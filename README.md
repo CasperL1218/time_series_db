@@ -21,11 +21,19 @@ answer as each new event arrives.
   defines a query over the moving window, `WINDOW;` watches it live, and
   `ALSO WHERE side = BUY;` adds to it
 - ✅ Append-only disk log: the shell appends every trade to a segmented
-  log on disk before the engines see it, and reads it back with `STORAGE;`
-  and `DUMP;` (see [Storage layer](#storage-layer))
-- ⏳ Not built yet: historical range queries over the stored log, and
-  filling a window from disk. `SELECT` and `WINDOW` still see only what the
-  live generator fed the window (see [Roadmap](#roadmap))
+  log on disk before the engines see it; `STORAGE;` shows its stats (see
+  [Storage layer](#storage-layer))
+- ✅ Two query paths, picked by `FROM`: live queries over the in-memory
+  window (the default, never touches the disk), and historical queries over
+  the stored log with `FROM DISK [LAST 10m | SINCE t | BETWEEN t1 AND t2]`,
+  scanned once and printed (see [Disk queries](#disk-queries))
+- ✅ OHLC bars: `OPEN`, `MAX`, `MIN`, `CLOSE` and
+  `GROUP BY BUCKET(1m)`, combinable with `symbol` / `side`
+- ✅ A new run resumes from disk: `GENERATE DATA` fills the window with the
+  newest stored trades and continues each symbol's price from its last
+  stored one (`preload=off` starts empty)
+- ⏳ Not built yet: real financial data, multi-series alignment (see
+  [Roadmap](#roadmap))
 
 The team has four members: Casper Liao, Daniel Zlotnick, Saanvi
 Ibrahimpatnam, and Jasmine Li.
@@ -76,7 +84,7 @@ window type and size:
 
 ```
                            +--> store.append(dp)      DiskStore (disk)      every trade ever generated, in order;
-                           |    (first, outside the                         read back by STORAGE / DUMP
+                           |    (first, outside the                         read back by FROM DISK     
                            |     shell's lock)
 FinancialDataGenerator ----+--> StreamEngine "all"    (no filter)           keeps every trade, so a new SELECT
   (background thread)      |                                                can start from the whole window
@@ -84,9 +92,17 @@ FinancialDataGenerator ----+--> StreamEngine "all"    (no filter)           keep
                                                        + aggregators)       every SELECT and ALSO
 ```
 
-The engines never read the store: the windows still hold only what the
-live generator fed them. If an append fails, that trade is not given to
-the engines and the generator stops.
+The engines never read the store while they run, so the live path costs
+no disk reads. The store is read only by `SELECT ... FROM DISK` (one
+sequential scan per query, see [Disk queries](#disk-queries)), by `STORAGE`
+and once per `GENERATE DATA` to fill the new window. If an
+append fails, that trade is not given to the engines and the generator
+stops.
+
+```
+SELECT ... FROM WINDOW (default)  -->  "query" engine, in memory     standing; WINDOW; watches it
+SELECT ... FROM DISK  [range]     -->  DiskQuery: store.scan(from, to)  -> WHERE -> aggregators   printed once
+```
 
 **Core**
 - **`DataPoint`**: an immutable `(timestamp, symbol, price, quantity, side)`
@@ -141,18 +157,33 @@ the engines and the generator stops.
 - **`MinAgg`** / **`MaxAgg`**: sliding-window min / max built on
   **`ExtremumAgg`**, a monotonic deque that drops points the new point
   beats or ties. Amortised O(1) per event; relies on FIFO eviction.
-- **`GroupByAggregator`**: one inner aggregator per distinct `symbol` or
-  `side`, for the shell's `GROUP BY`. A group appears with its first point
-  and disappears when its last point is evicted. `results()` returns a
-  sorted map of group → value; `result()` throws, since there is no single
-  value.
+- **`OpenAgg`** / **`CloseAgg`**: the oldest / newest point's value, i.e.
+  the open and close of an OHLC bar. `OpenAgg` keeps the values in arrival
+  order so it stays right as points are evicted; `CloseAgg` is O(1).
+- **`GroupByAggregator`**: one inner aggregator per distinct group key, for
+  the shell's `GROUP BY`. A group appears with its first point and
+  disappears when its last point is evicted. `results()` returns a sorted
+  map of group → value; `result()` throws, since there is no single value.
+- **`GroupKey`**: what a `GROUP BY` groups on: `symbol`, `side` and/or a
+  time bucket `BUCKET(d)`, e.g. `BUCKET(1m), symbol`. Buckets line up with
+  the local clock (`BUCKET(1h)` starts on the hour), and keys sort in time
+  order.
+
+**Queries**
+- **`QueryParser`**: parses the `SELECT` / `ALSO` clauses (`FROM`, `WHERE`,
+  `GROUP BY`, `LIMIT`) into `Clauses`; `WHERE` conditions go through
+  `FilterParser`.
+- **`TimeLiterals`**: durations (`500ms`, `30s`, `10m`, `2h`, `1d`) and
+  times (`2026-11-20`, `'2026-11-20 12:05'`, `12:05`, `now`).
+- **`DiskQuery`**: a `FROM DISK` query: scans the store once through the
+  same filter and aggregators and prints the trades, one line of
+  aggregates, or a table of groups.
 
 **Entry point**
-- **`Shell`**: the interactive shell described below. It parses the
-  `;`-terminated statements (the `SELECT` / `WHERE` / `GROUP BY` clauses
-  itself, `WHERE` conditions with `FilterParser`), runs the
+- **`Shell`**: the interactive shell described below. It splits input into
+  `;`-terminated statements (query clauses via `QueryParser`), runs the
   generator thread and the two engines, appends every trade to the
-  `DiskStore`, and prints the live views.
+  `DiskStore`, runs `FROM DISK` queries, and prints the live views.
 
 **Storage** (package `com.tsdb.storage`, see [Storage layer](#storage-layer))
 - **`DiskStore`**, **`RecordCursor`**, **`RecordCodec`**, **`Segment`**: the
@@ -160,7 +191,7 @@ the engines and the generator stops.
   query class.
 
 The engine and its windows, filters and aggregators run in memory; the
-only disk I/O is the store's append-only log.
+only disk I/O is the store's append-only log and the scans that read it.
 
 ### Project Layout
 
@@ -215,32 +246,39 @@ prints one line, e.g. `Storage: data (70 record(s) in 1 segment(s))`, with
 
 | Statement | What it does |
 |---|---|
-| `GENERATE DATA window=<count\|time> size=<n> [interval=<ms>] [events=<n>];` | Start generating trades in the background. Labels can come in any order, and spaces around `=` are fine. `window=count size=N` keeps the last `N` trades; `window=time size=S` keeps the last `S` seconds of trades. `interval`: about how often a trade arrives, in ms (default `400`). `events`: how many trades to make (`0` or omitted = until `STOP DATA`). The query starts as `SELECT *`. |
-| `SELECT * [WHERE <condition>];` | A **new** query: the trades that match the condition (or every trade without `WHERE`), now and as they arrive. |
-| `SELECT <aggregates> [WHERE <condition>] [GROUP BY symbol\|side];` | A **new** query computing aggregates over the matching trades. Aggregates are `AVERAGE`, `SUM`, `MIN`, `MAX` (each optionally followed by `price` or `qty`; `price` is the default) and `COUNT`, separated by commas, e.g. `SELECT AVERAGE, MAX qty, COUNT;`. `AVG` works too. `GROUP BY` gives one value per ticker (or per side) for every aggregate; `ticker` works too. |
-| `ALSO [SELECT <aggregates>] [WHERE <condition>] [GROUP BY symbol\|side];` | **Add to** the current query, using at least one clause. `WHERE` narrows it: after `SELECT * WHERE ticker = AAPL;`, `ALSO WHERE price < 200;` gives `ticker = AAPL AND price < 200`. `SELECT` adds aggregates to the ones it has. `GROUP BY` replaces the grouping. Can be repeated. |
-| `WINDOW;` | Watch the current query live. |
+| `GENERATE DATA window=<count\|time> size=<n> [interval=<ms>] [events=<n>] [preload=on\|off];` | Start generating trades in the background. Labels can come in any order, and spaces around `=` are fine. `window=count size=N` keeps the last `N` trades; `window=time size=S` keeps the last `S` seconds of trades. `interval`: about how often a trade arrives, in ms (default `400`). `events`: how many trades to make (`0` or omitted = until `STOP DATA`). `preload` (default `on`): fill the window with the newest stored trades first and continue each symbol's price from its last stored one; `off` starts empty with random prices. The query starts as `SELECT *`. |
+| `SELECT * [WHERE <condition>];` | A **new** live query: the trades in the window that match the condition (or every trade without `WHERE`), now and as they arrive. |
+| `SELECT <aggregates> [WHERE <condition>] [GROUP BY <group>];` | A **new** live query computing aggregates over the matching trades. Aggregates are `AVERAGE`, `SUM`, `MIN`, `MAX`, `OPEN`, `CLOSE` (each optionally followed by `price` or `qty`; `price` is the default) and `COUNT`, separated by commas, e.g. `SELECT AVERAGE, MAX qty, COUNT;`. `AVG` works too. `GROUP BY` gives one value per group for every aggregate: `symbol` (or `ticker`), `side`, `BUCKET(<duration>)`, or several of them separated by commas. |
+| `SELECT ... FROM DISK [<range>] [WHERE ...] [GROUP BY ...] [LIMIT <n>];` | A **one-off** query over the stored trades instead of the window; see [Disk queries](#disk-queries). Works whether or not the generator is running. |
+| `ALSO [SELECT <aggregates>] [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];` | **Add to** the last query, live or disk, using at least one clause. `WHERE` narrows it: after `SELECT * WHERE ticker = AAPL;`, `ALSO WHERE price < 200;` gives `ticker = AAPL AND price < 200`. `SELECT` adds aggregates to the ones it has. `GROUP BY` and `LIMIT` replace. A disk query keeps its `FROM` and is scanned again. Can be repeated. |
+| `WINDOW;` | Watch the live query. |
 | Enter (empty line) | Stop watching. The generator keeps running. |
 | `STOP DATA;` | Stop the generator. The window stays and can still be queried (`WINDOW` then prints once); `GENERATE DATA` starts over with a new window. The store is fsynced. |
-| `WAIT DATA;` | Block until a run started with `events=<n>` has produced all of them (prints a message and returns if nothing is running). Statements after it, even on the same line, wait too, which makes piped, scripted sessions deterministic. |
 | `STORAGE;` | Show the disk store: records stored, segments and bytes on disk, how many records are still buffered or not yet fsynced, the newest timestamp. |
-| `DUMP [FIRST <n> \| LAST <n>];` | Print stored trades with their sequence numbers and full date-time, oldest first. Default `LAST 10`. Reads the store, not the window, so it is not affected by the current query. |
 | `HELP;`, `EXIT` | List the statements; quit (the store is fsynced and closed first). |
 
-Clauses go in the order `SELECT`, `WHERE`, `GROUP BY`, as in SQL. The
-full grammar (keywords are case-insensitive; line breaks count as spaces):
+Clauses go in the order `SELECT`, `FROM`, `WHERE`, `GROUP BY`, `LIMIT`, as
+in SQL. The full grammar (keywords are case-insensitive; line breaks count
+as spaces):
 
 ```
 statement  := ( generate | select | also | WINDOW | STOP DATA | HELP | storage ) ";"   |   EXIT
-generate   := GENERATE DATA window=(count|time) size=<n> [interval=<ms>] [events=<n>]
-select     := SELECT ( "*" | aggregates ) [WHERE condition] [GROUP BY group]
-also       := ALSO [SELECT aggregates] [WHERE condition] [GROUP BY group]     -- at least one clause
+generate   := GENERATE DATA window=(count|time) size=<n> [interval=<ms>] [events=<n>] [preload=(on|off)]
+select     := SELECT ( "*" | aggregates ) [FROM source] [WHERE condition] [GROUP BY group] [LIMIT <n>]
+also       := ALSO [SELECT aggregates] [WHERE condition] [GROUP BY group] [LIMIT <n>]   -- at least one clause
+source     := WINDOW                                       -- the default: the live window
+            | DISK [ LAST duration | SINCE time | BETWEEN time AND time ]
 aggregates := aggregate ( "," aggregate )*
-aggregate  := (AVERAGE | AVG | SUM | MIN | MAX) [price | qty]   |   COUNT
-group      := symbol | ticker | side
+aggregate  := (AVERAGE | AVG | SUM | MIN | MAX | OPEN | CLOSE) [price | qty]   |   COUNT
+group      := part ( "," part )*          part := symbol | ticker | side | BUCKET(duration)
+duration   := <n>(ms | s | m | h | d)                       -- e.g. 500ms, 30s, 10m, 2h, 1d
+time       := yyyy-MM-dd | 'yyyy-MM-dd HH:mm[:ss[.SSS]]' | HH:mm[:ss[.SSS]] (today) | now
 condition  := see "Condition syntax" below
-storage    := WAIT DATA   |   STORAGE   |   DUMP [ (FIRST | LAST) <n> ]
+storage    := STORAGE
 ```
+
+`LIMIT` only applies to `FROM DISK` (a live window's size is its limit),
+and a time range needs `FROM DISK` too.
 
 **Coming from the old commands**
 
@@ -362,6 +400,64 @@ Showing SELECT COUNT, MIN price, MAX price over a count-based window (last 5 poi
   11:50:09.617  COUNT = 5   MIN price = 132.76   MAX price = 472.30
 ```
 
+### Disk queries
+
+`FROM DISK` runs the same filter and aggregators as a live query, but over
+the stored log, once:
+
+```
+store.scan(from, to)          binary search for the range's start, then a sequential read, 64 KB at a time
+   -> WHERE                   checked on each record in the range
+   -> aggregators.onInsert    nothing is evicted: the whole range is one window
+   -> print                   the trades (SELECT *), one line of aggregates, or a table of groups
+```
+
+- **Range.** Without one, the whole log is scanned. `LAST 10m` counts back
+  from the **newest stored trade** (the way a time window counts back from
+  its newest point), so it still finds data after a restart days later.
+  `SINCE t` runs to the end; `BETWEEN t1 AND t2` includes both ends. Times
+  are in the local zone. Only the range is pushed down to the store;
+  `WHERE ticker = ...` is checked per record within it.
+- **`LIMIT`.** How many rows print: trades for `SELECT *`, groups for
+  `GROUP BY` (default 100). `SELECT *` stops scanning once it has the
+  limit and says there are more.
+- **`GROUP BY BUCKET(d)`** puts each trade in the `d`-wide slice of the
+  local clock it falls in, e.g. per minute with `BUCKET(1m)`. With
+  `OPEN, MAX, MIN, CLOSE` that makes candlesticks. Buckets also work on
+  the live window.
+- **Cost.** A scan is sequential and its memory stays constant (plus one
+  entry per group), and it reads a snapshot, so the generator keeps
+  appending while it runs. 1M stored trades are 32 MB; a full scan of that
+  takes well under a second. The live path never waits on it.
+- **`ALSO`** after a disk query adds to it and scans again; it keeps the
+  query's `FROM`. `WINDOW;` always watches the live query.
+
+```
+tsdb> SELECT COUNT, AVERAGE FROM DISK GROUP BY symbol;
+SELECT COUNT, AVERAGE price FROM DISK GROUP BY symbol:
+  Scanned 3000 stored trade(s) over the whole log in 8.0 ms; 3000 match.
+  symbol  COUNT  AVERAGE price
+  ------  -----  -------------
+  AAPL      486         294.37
+  AMZN      496         141.23
+  ...
+
+tsdb> SELECT OPEN, MAX, MIN, CLOSE, COUNT FROM DISK LAST 5m WHERE ticker = NVDA GROUP BY BUCKET(1m);
+SELECT OPEN price, MAX price, MIN price, CLOSE price, COUNT FROM DISK LAST 5m WHERE symbol=NVDA GROUP BY BUCKET(1m):
+  Scanned 3000 stored trade(s) over LAST 5m (2026-11-30T00:13:04.213 .. 2026-11-30T00:18:04.213) in 17.0 ms; 496 match.
+  BUCKET(1m)           OPEN price  MAX price  MIN price  CLOSE price  COUNT
+  -------------------  ----------  ---------  ---------  -----------  -----
+  2026-11-30 00:18:00      408.83     411.65     382.84       386.73    496
+
+tsdb> SELECT * FROM DISK WHERE ticker = AAPL LIMIT 4;
+SELECT * FROM DISK WHERE symbol=AAPL LIMIT 4:
+  Scanned 26 stored trade(s) over the whole log in 0.8 ms; showing the first 4 that match (more do; raise LIMIT or narrow the range).
+         6  2026-11-30T00:18:01.220  AAPL    SELL $285.36     qty=43
+        19  2026-11-30T00:18:01.233  AAPL    SELL $285.92     qty=370
+        23  2026-11-30T00:18:01.237  AAPL    SELL $286.72     qty=186
+        24  2026-11-30T00:18:01.238  AAPL    BUY  $286.75     qty=290
+```
+
 ### Storage layer
 
 Package `com.tsdb.storage` keeps every trade on disk in an append-only
@@ -449,6 +545,7 @@ java -cp out com.tsdb.WindowTest           # window eviction            -> ALL T
 java -cp out com.tsdb.EngineContractTest   # filter -> window -> aggregators contract -> ALL CONTRACT TESTS PASSED
 java -cp out com.tsdb.FilterTest           # operators, AND/OR, bad input -> ALL 66 FILTER TESTS PASSED
 java -cp out com.tsdb.AggregatorTest       # aggregates vs brute force, group by, shell aggregate syntax -> ALL 51 AGGREGATOR TESTS PASSED
+java -cp out com.tsdb.QueryTest            # FROM/LIMIT/BUCKET parsing, times, OPEN/CLOSE, FROM DISK vs brute force -> ALL 112 QUERY TESTS PASSED
 java -cp out com.tsdb.storage.RecordCodecTest      # 32-byte record format, every byte flip caught -> ALL 37 RECORD CODEC TESTS PASSED
 java -cp out com.tsdb.storage.SegmentTest          # header checks, binary search, torn-tail recovery -> ALL 83 SEGMENT TESTS PASSED
 java -cp out com.tsdb.storage.DiskStoreTest        # scans, rolling, reopen, crashes, corruption, lock, concurrency -> ALL 120 DISK STORE TESTS PASSED
@@ -479,11 +576,15 @@ STORAGE LAYER  ✅ done (first step toward Version 5)
   Append-only disk log: every trade is stored, survives restarts, and can be
   scanned by sequence number or time range through the DiskStore API
 
-VERSION 5 / final project  ⏳ not built yet
-  Historical range queries over the stored log (a query command on top of
-  DiskStore.scan), filling a window from disk instead of only from the live
-  generator, larger datasets, real financial data, more advanced queries
-  (OHLC bucketed aggregation, multi-series alignment).
+VERSION 5  ✅ done
+  Two query paths: live (FROM WINDOW, in memory) and historical
+  (FROM DISK [LAST | SINCE | BETWEEN], one scan over DiskStore.scan)
+  OHLC bucketed aggregation: OPEN / MAX / MIN / CLOSE ... GROUP BY BUCKET(1m)[, symbol]
+  A new run's window is filled from disk, and prices continue from the log
+
+FINAL PROJECT  ⏳ not built yet
+  Larger datasets, real financial data (e.g. LOAD CSV), multi-series
+  alignment, per-segment summaries so FROM DISK aggregates can skip scans.
   See "Original Proposal" below.
 ```
 

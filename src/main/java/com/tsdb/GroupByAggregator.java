@@ -6,8 +6,9 @@ import java.util.TreeMap;
 import java.util.function.Supplier;
 
 /**
- * Runs one inner aggregator per distinct value of a text field (symbol or
- * side), e.g. the shell's {@code AVERAGE GROUP BY symbol}.
+ * Runs one inner aggregator per distinct group key, e.g. the shell's
+ * {@code AVERAGE GROUP BY symbol} or {@code OPEN GROUP BY BUCKET(1m), symbol}
+ * (see {@link GroupKey}).
  *
  * Groups appear when their first point enters the window and disappear when
  * their last point is evicted, so {@link #results()} lists exactly the groups
@@ -25,7 +26,7 @@ public final class GroupByAggregator implements Aggregator {
         Group(Aggregator agg) { this.agg = agg; }
     }
 
-    private final FieldFilter.Field groupField;
+    private final GroupKey key;
     private final Supplier<Aggregator> factory;
     private final String innerLabel;
     private final SortedMap<String, Group> groups = new TreeMap<>();
@@ -35,22 +36,23 @@ public final class GroupByAggregator implements Aggregator {
      * @param factory    creates a fresh inner aggregator for each new group
      */
     public GroupByAggregator(FieldFilter.Field groupField, Supplier<Aggregator> factory) {
-        if (groupField == null || groupField.numeric) {
-            throw new IllegalArgumentException("GROUP BY needs a text field (symbol or side), got "
-                    + (groupField == null ? "null" : groupField.label()));
-        }
+        this(GroupKey.of(groupField), factory);
+    }
+
+    /**
+     * @param key     what to group on
+     * @param factory creates a fresh inner aggregator for each new group
+     */
+    public GroupByAggregator(GroupKey key, Supplier<Aggregator> factory) {
+        if (key == null) throw new IllegalArgumentException("key must not be null");
         if (factory == null) throw new IllegalArgumentException("factory must not be null");
-        this.groupField = groupField;
+        this.key = key;
         this.factory = factory;
         this.innerLabel = factory.get().describe();
     }
 
     private String keyOf(DataPoint p) {
-        switch (groupField) {
-            case SYMBOL: return p.getSymbol();
-            case SIDE:   return p.getSide().name();
-            default: throw new AssertionError(groupField);
-        }
+        return key.keyOf(p);
     }
 
     @Override
@@ -84,8 +86,13 @@ public final class GroupByAggregator implements Aggregator {
         return Collections.unmodifiableSortedMap(out);
     }
 
+    /** The aggregate inside each group, e.g. "AVERAGE price". */
+    public String innerLabel() {
+        return innerLabel;
+    }
+
     @Override
     public String describe() {
-        return innerLabel + " GROUP BY " + groupField.label();
+        return innerLabel + " GROUP BY " + key.label();
     }
 }

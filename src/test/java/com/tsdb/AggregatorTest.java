@@ -186,7 +186,7 @@ public class AggregatorTest {
                 List.of("MAX quantity GROUP BY symbol"));
         check("parser: group by side", describeAll(build("max qty GROUP BY side")),
                 List.of("MAX quantity GROUP BY side"));
-        Supplier<Aggregator> count = Shell.parseAggregates("COUNT").get(0);
+        Supplier<Aggregator> count = QueryParser.parseAggregates("COUNT").get(0);
         check("parser: each use gets a fresh aggregator", count.get() != count.get(), true);
     }
 
@@ -205,7 +205,7 @@ public class AggregatorTest {
 
         for (String name : List.of("FOO", "MEDIAN")) {
             try {
-                Shell.parseAggregates(name);
+                QueryParser.parseAggregates(name);
                 check("'" + name + "' is rejected", false, true);
             } catch (IllegalArgumentException e) {
                 check("'" + name + "' reads as an unknown aggregate", e.getMessage().startsWith("Unknown aggregate"), true);
@@ -220,7 +220,7 @@ public class AggregatorTest {
 
     private static List<Aggregator> build(String text) {
         List<Aggregator> out = new ArrayList<>();
-        for (Supplier<Aggregator> s : Shell.parseAggregates(text)) out.add(s.get());
+        for (Supplier<Aggregator> s : QueryParser.parseAggregates(text)) out.add(s.get());
         return out;
     }
 
@@ -232,7 +232,7 @@ public class AggregatorTest {
 
     private static void expectBad(String text, String why) {
         try {
-            Shell.parseAggregates(text);
+            QueryParser.parseAggregates(text);
             failures++;
             System.out.println("  FAIL bad input accepted (" + why + "): \"" + text + "\"");
         } catch (IllegalArgumentException e) {
