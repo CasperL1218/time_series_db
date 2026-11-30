@@ -56,24 +56,22 @@ public class QueryTest {
     // ---- parser ----
 
     private static void testParserSources() {
-        QueryParser.Clauses c = QueryParser.parseClauses("COUNT", false);
-        check("no FROM means the live window", c.source, QueryParser.Source.WINDOW);
-        check("FROM WINDOW", QueryParser.parseClauses("* FROM window", false).source, QueryParser.Source.WINDOW);
+        check("FROM LOCAL", QueryParser.parseClauses("* FROM local", false).source, QueryParser.Source.LOCAL);
 
-        c = QueryParser.parseClauses("COUNT FROM DISK", false);
+        QueryParser.Clauses c = QueryParser.parseClauses("COUNT(*) FROM DISK", false);
         check("FROM DISK", c.source, QueryParser.Source.DISK);
         check("FROM DISK without a range scans everything", c.range, null);
 
-        c = QueryParser.parseClauses("COUNT from disk last 10m", false);
+        c = QueryParser.parseClauses("COUNT(*) from disk last 10m", false);
         check("LAST 10m", c.range.toString(), "LAST 10m");
         check("LAST counts back from the newest trade", c.range.resolve(1_000_000)[0], 1_000_000L - 600_000);
         check("LAST ends at the newest trade", c.range.resolve(1_000_000)[1], 1_000_000L);
 
-        c = QueryParser.parseClauses("COUNT FROM DISK SINCE 2026-11-20", false);
+        c = QueryParser.parseClauses("COUNT(*) FROM DISK SINCE 2026-11-20", false);
         check("SINCE starts at the time", c.range.resolve(0)[0], midnight(2026, 11, 20));
         check("SINCE runs to the end", c.range.resolve(0)[1], Long.MAX_VALUE);
 
-        c = QueryParser.parseClauses("COUNT FROM DISK BETWEEN '2026-11-20 12:00' AND '2026-11-20 12:05:30'", false);
+        c = QueryParser.parseClauses("COUNT(*) FROM DISK BETWEEN '2026-11-20 12:00' AND '2026-11-20 12:05:30'", false);
         long noon = local(2026, 11, 20, 12, 0, 0);
         check("BETWEEN start", c.range.resolve(0)[0], noon);
         check("BETWEEN end", c.range.resolve(0)[1], noon + 330_000);
@@ -81,10 +79,10 @@ public class QueryTest {
 
     private static void testParserClauses() {
         QueryParser.Clauses c = QueryParser.parseClauses(
-                "OPEN, MAX, MIN, CLOSE qty FROM DISK LAST 1h WHERE ticker = NVDA GROUP BY BUCKET(1m), symbol LIMIT 20", false);
-        check("every clause: aggregates", names(c.select), List.of("OPEN price", "MAX price", "MIN price", "CLOSE quantity"));
-        check("every clause: where", c.where.describe(), "symbol=NVDA");
-        check("every clause: group by", c.groupBy.label(), "BUCKET(1m), symbol");
+                "OPEN(price), MAX(price), MIN(price), CLOSE(qty) FROM DISK LAST 1h WHERE ticker = NVDA GROUP BY BUCKET(1m), ticker LIMIT 20", false);
+        check("every clause: aggregates", names(c.select), List.of("OPEN(price)", "MAX(price)", "MIN(price)", "CLOSE(qty)"));
+        check("every clause: where", c.where.describe(), "ticker=NVDA");
+        check("every clause: group by", c.groupBy.label(), "BUCKET(1m), ticker");
         check("every clause: limit", c.limit, 20);
         check("every clause: range", c.range.toString(), "LAST 1h");
 
@@ -95,37 +93,40 @@ public class QueryTest {
         c = QueryParser.parseClauses("LIMIT 7", true);
         check("ALSO LIMIT on its own", c.limit, 7);
         check("ALSO leaves the source alone", c.source, null);
-        c = QueryParser.parseClauses("SELECT OPEN GROUP BY side", true);
-        check("ALSO SELECT + GROUP BY", names(c.select) + " " + c.groupBy.label(), "[OPEN price] side");
+        c = QueryParser.parseClauses("SELECT OPEN(price) GROUP BY side", true);
+        check("ALSO SELECT + GROUP BY", names(c.select) + " " + c.groupBy.label(), "[OPEN(price)] side");
 
-        check("GROUP BY side, BUCKET keeps the order", QueryParser.parseClauses("COUNT GROUP BY side, bucket( 30s )", false)
+        check("GROUP BY side, BUCKET keeps the order", QueryParser.parseClauses("COUNT(*) FROM LOCAL GROUP BY side, bucket( 30s )", false)
                 .groupBy.label(), "side, BUCKET(30s)");
-        check("parseAggregates with a bucket", names(QueryParser.parseAggregates("COUNT GROUP BY BUCKET(2h)")),
-                List.of("COUNT GROUP BY BUCKET(2h)"));
+        check("parseAggregates with a bucket", names(QueryParser.parseAggregates("COUNT(*) GROUP BY BUCKET(2h)")),
+                List.of("COUNT(*) GROUP BY BUCKET(2h)"));
     }
 
     private static void testParserBadInput() {
-        bad("COUNT FROM", false, "FROM with nothing after it");
-        bad("COUNT FROM TABLE", false, "unknown source");
-        bad("COUNT FROM WINDOW LAST 5m", false, "range on the live window");
-        bad("COUNT FROM DISK LAST", false, "LAST without a duration");
-        bad("COUNT FROM DISK LAST 5", false, "duration without a unit");
-        bad("COUNT FROM DISK LAST 0s", false, "zero duration");
-        bad("COUNT FROM DISK SINCE yesterday", false, "unreadable time");
-        bad("COUNT FROM DISK BETWEEN 12:00", false, "BETWEEN with one end");
-        bad("COUNT FROM DISK BETWEEN 12:00 AND 11:00", false, "BETWEEN backwards");
-        bad("COUNT FROM DISK BETWEEN 25:00 AND 26:00", false, "impossible hour");
-        bad("COUNT FROM DISK UNTIL 12:00", false, "unknown range keyword");
-        bad("COUNT WHERE price > 1 FROM DISK", false, "FROM after WHERE");
-        bad("COUNT FROM DISK LIMIT 0", false, "LIMIT 0");
-        bad("COUNT FROM DISK LIMIT ten", false, "LIMIT not a number");
+        bad("COUNT(*)", false, "no FROM");
+        bad("COUNT(*) FROM", false, "FROM with nothing after it");
+        bad("COUNT(*) FROM TABLE", false, "unknown source");
+        bad("COUNT(*) FROM WINDOW", false, "old source name");
+        bad("COUNT(*) FROM LOCAL LAST 5m", false, "range on the live window");
+        bad("COUNT(*) FROM DISK LAST", false, "LAST without a duration");
+        bad("COUNT(*) FROM DISK LAST 5", false, "duration without a unit");
+        bad("COUNT(*) FROM DISK LAST 0s", false, "zero duration");
+        bad("COUNT(*) FROM DISK SINCE yesterday", false, "unreadable time");
+        bad("COUNT(*) FROM DISK BETWEEN 12:00", false, "BETWEEN with one end");
+        bad("COUNT(*) FROM DISK BETWEEN 12:00 AND 11:00", false, "BETWEEN backwards");
+        bad("COUNT(*) FROM DISK BETWEEN 25:00 AND 26:00", false, "impossible hour");
+        bad("COUNT(*) FROM DISK UNTIL 12:00", false, "unknown range keyword");
+        bad("COUNT(*) WHERE price > 1 FROM DISK", false, "FROM after WHERE");
+        bad("COUNT(*) FROM DISK LIMIT 0", false, "LIMIT 0");
+        bad("COUNT(*) FROM DISK LIMIT ten", false, "LIMIT not a number");
         bad("* LIMIT 5 FROM DISK", false, "LIMIT not last");
-        bad("COUNT GROUP BY BUCKET(1m), BUCKET(1h)", false, "two buckets");
-        bad("COUNT GROUP BY symbol, ticker", false, "the same field twice");
-        bad("COUNT GROUP BY BUCKET()", false, "bucket without a width");
-        bad("COUNT GROUP BY BUCKET(1m) symbol", false, "missing comma in GROUP BY");
-        bad("COUNT GROUP BY price", false, "numeric GROUP BY");
-        bad("OPEN symbol", false, "OPEN on a text field");
+        bad("COUNT(*) FROM LOCAL GROUP BY BUCKET(1m), BUCKET(1h)", false, "two buckets");
+        bad("COUNT(*) FROM LOCAL GROUP BY ticker, ticker", false, "the same field twice");
+        bad("COUNT(*) FROM LOCAL GROUP BY BUCKET()", false, "bucket without a width");
+        bad("COUNT(*) FROM LOCAL GROUP BY BUCKET(1m) ticker", false, "missing comma in GROUP BY");
+        bad("COUNT(*) FROM LOCAL GROUP BY price", false, "numeric GROUP BY");
+        bad("OPEN(ticker) FROM LOCAL", false, "OPEN on a text field");
+        bad("OPEN FROM LOCAL", false, "aggregate without parentheses");
         bad("FROM DISK", true, "ALSO FROM");
         bad("", true, "ALSO with nothing");
     }
@@ -169,7 +170,7 @@ public class QueryTest {
         DataPoint p = new DataPoint(t, "AAPL", 10, 1, DataPoint.Side.SELL);
         GroupKey k = new GroupKey.Builder().bucket(60_000).field(FieldFilter.Field.SYMBOL).build();
         check("compound key", k.keyOf(p), "2026-11-20 12:34:00 AAPL");
-        check("compound label", k.label(), "BUCKET(1m), symbol");
+        check("compound label", k.label(), "BUCKET(1m), ticker");
         check("side key", GroupKey.of(FieldFilter.Field.SIDE).keyOf(p), "SELL");
         check("keys sort in time order", GroupKey.formatBucket(local(2026, 11, 20, 9, 0, 0))
                 .compareTo(GroupKey.formatBucket(local(2026, 11, 20, 10, 0, 0))) < 0, true);
@@ -224,7 +225,7 @@ public class QueryTest {
                 long last = all.get(all.size() - 1).getTimestampMillis();
 
                 // Aggregates over the whole log.
-                DiskQuery.Result r = run(store, "COUNT, AVERAGE, MIN, MAX qty, SUM qty FROM DISK");
+                DiskQuery.Result r = run(store, "COUNT(*), AVG(price), MIN(price), MAX(qty), SUM(qty) FROM DISK");
                 check("disk: scans every record", r.scanned, 5000L);
                 check("disk: COUNT", r.aggregators.get(0).result(), 5000.0);
                 check("disk: AVERAGE", close(r.aggregators.get(1).result(),
@@ -238,7 +239,7 @@ public class QueryTest {
 
                 // WHERE.
                 Predicate<DataPoint> aaplBuy = p -> p.getSymbol().equals("AAPL") && p.getSide() == DataPoint.Side.BUY;
-                r = run(store, "COUNT FROM DISK WHERE ticker = AAPL AND side = BUY");
+                r = run(store, "COUNT(*) FROM DISK WHERE ticker = AAPL AND side = BUY");
                 check("disk: WHERE", r.aggregators.get(0).result(), (double) all.stream().filter(aaplBuy).count());
 
                 // Time ranges, against brute force over the same span.
@@ -246,27 +247,27 @@ public class QueryTest {
                 long to = first + 2 * (last - first) / 3;
                 String between = "BETWEEN '" + text(from) + "' AND '" + text(to) + "'";
                 long fromS = from / 1000 * 1000, toS = to / 1000 * 1000; // text() drops the milliseconds
-                r = run(store, "COUNT FROM DISK " + between);
+                r = run(store, "COUNT(*) FROM DISK " + between);
                 long expected = all.stream().filter(p -> p.getTimestampMillis() >= fromS && p.getTimestampMillis() <= toS).count();
                 check("disk: BETWEEN counts the range, inclusive", r.aggregators.get(0).result(), (double) expected);
                 check("disk: BETWEEN scans only the range", r.scanned, expected);
 
-                r = run(store, "COUNT FROM DISK LAST 10m");
+                r = run(store, "COUNT(*) FROM DISK LAST 10m");
                 expected = all.stream().filter(p -> p.getTimestampMillis() >= last - 600_000).count();
                 check("disk: LAST 10m from the newest trade", r.aggregators.get(0).result(), (double) expected);
 
-                r = run(store, "COUNT FROM DISK SINCE '" + text(to) + "'");
+                r = run(store, "COUNT(*) FROM DISK SINCE '" + text(to) + "'");
                 expected = all.stream().filter(p -> p.getTimestampMillis() >= toS).count();
                 check("disk: SINCE", r.aggregators.get(0).result(), (double) expected);
 
                 // GROUP BY symbol.
-                r = run(store, "COUNT, AVERAGE FROM DISK GROUP BY symbol");
+                r = run(store, "COUNT(*), AVG(price) FROM DISK GROUP BY ticker");
                 SortedMap<String, Double> counts = new TreeMap<>();
                 for (DataPoint p : all) counts.merge(p.getSymbol(), 1.0, Double::sum);
-                check("disk: GROUP BY symbol", ((GroupByAggregator) r.aggregators.get(0)).results(), counts);
+                check("disk: GROUP BY ticker", ((GroupByAggregator) r.aggregators.get(0)).results(), counts);
 
                 // OHLC per minute bucket for one ticker.
-                r = run(store, "OPEN, MAX, MIN, CLOSE, COUNT FROM DISK WHERE ticker = NVDA GROUP BY BUCKET(1m)");
+                r = run(store, "OPEN(price), MAX(price), MIN(price), CLOSE(price), COUNT(*) FROM DISK WHERE ticker = NVDA GROUP BY BUCKET(1m)");
                 Map<String, double[]> bars = new TreeMap<>(); // open, high, low, close, count
                 for (DataPoint p : all) {
                     if (!p.getSymbol().equals("NVDA")) continue;
@@ -303,10 +304,10 @@ public class QueryTest {
                 check("disk: default LIMIT", r.rows.size(), DiskQuery.DEFAULT_LIMIT);
 
                 // ALSO on a disk query.
-                DiskQuery q = DiskQuery.of(QueryParser.parseClauses("COUNT FROM DISK WHERE ticker = AAPL", false));
-                q = q.also(QueryParser.parseClauses("SELECT MAX WHERE side = BUY LIMIT 9", true));
+                DiskQuery q = DiskQuery.of(QueryParser.parseClauses("COUNT(*) FROM DISK WHERE ticker = AAPL", false));
+                q = q.also(QueryParser.parseClauses("SELECT MAX(price) WHERE side = BUY LIMIT 9", true));
                 check("disk: ALSO describes the merged query", q.describe(),
-                        "SELECT COUNT, MAX price FROM DISK WHERE symbol=AAPL AND side=BUY LIMIT 9");
+                        "SELECT COUNT(*), MAX(price) FROM DISK WHERE ticker=AAPL AND side=BUY LIMIT 9");
                 r = q.run(store);
                 check("disk: ALSO narrows the scan", r.aggregators.get(0).result(), (double) all.stream().filter(aaplBuy).count());
                 check("disk: ALSO adds aggregates", r.aggregators.get(1).result(),
@@ -314,7 +315,7 @@ public class QueryTest {
 
                 // A query sees only records that existed when it started; later appends show up next time.
                 store.append(new DataPoint(last + 1, "AAPL", 1, 1, DataPoint.Side.BUY));
-                check("disk: a new run sees new appends", run(store, "COUNT FROM DISK").aggregators.get(0).result(), 5001.0);
+                check("disk: a new run sees new appends", run(store, "COUNT(*) FROM DISK").aggregators.get(0).result(), 5001.0);
 
                 try {
                     DiskQuery.of(QueryParser.parseClauses("* FROM DISK GROUP BY symbol", false));
@@ -331,7 +332,7 @@ public class QueryTest {
     private static void testEmptyStore() throws IOException {
         Path dir = Files.createTempDirectory("tsdb-querytest-empty");
         try (DiskStore store = DiskStore.open(dir, DiskStore.Options.defaults())) {
-            DiskQuery.Result r = run(store, "COUNT FROM DISK LAST 1h");
+            DiskQuery.Result r = run(store, "COUNT(*) FROM DISK LAST 1h");
             check("empty store: flagged", r.storeEmpty, true);
             check("empty store: COUNT is 0", r.aggregators.get(0).result(), 0.0);
         } finally {

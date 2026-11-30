@@ -45,7 +45,7 @@ public final class DiskQuery {
     public DiskQuery(QueryParser.TimeRange range, Filter filter, List<Supplier<Aggregator>> aggs,
                      GroupKey groupBy, Integer limit) {
         if (groupBy != null && aggs.isEmpty()) {
-            throw new IllegalArgumentException("GROUP BY needs aggregates, e.g. SELECT AVERAGE, COUNT FROM DISK GROUP BY symbol;");
+            throw new IllegalArgumentException("GROUP BY needs aggregates, e.g. SELECT AVG(price), COUNT(*) FROM DISK GROUP BY ticker;");
         }
         this.range = range;
         this.filter = filter == null ? Filter.ACCEPT_ALL : filter;
@@ -71,7 +71,7 @@ public final class DiskQuery {
         return limit == null ? DEFAULT_LIMIT : limit;
     }
 
-    /** As a statement, e.g. "SELECT COUNT FROM DISK LAST 10m WHERE symbol=AAPL GROUP BY side". */
+    /** As a statement, e.g. "SELECT COUNT(*) FROM DISK LAST 10m WHERE ticker=AAPL GROUP BY side". */
     public String describe() {
         StringBuilder sb = new StringBuilder(QueryParser.describeSelect(aggs)).append(" FROM DISK");
         if (range != null) sb.append(' ').append(range);
@@ -140,28 +140,28 @@ public final class DiskQuery {
         return r;
     }
 
-    /** Prints a run's result: a line about the scan, then the trades, one aggregate line, or a table of groups. */
+    /**
+     * Prints a run's result (the trades, one line of aggregates, or a table
+     * of groups) and then one short line: how many trades matched, how long
+     * the scan took, and whether LIMIT cut anything off.
+     */
     public void print(Result r, PrintStream out) {
-        out.println(describe() + ":");
         if (r.storeEmpty) {
-            out.println("  The store is empty. GENERATE DATA ...; stores trades as it generates them.");
+            out.println("No trades stored yet.");
             return;
         }
-        String span = range == null ? "the whole log" : range + " (" + time(r.from) + " .. " + time(r.to) + ")";
-        String when = String.format("%.1f ms", r.elapsedNanos / 1e6);
+        String ms = String.format("%.0f ms", r.elapsedNanos / 1e6);
         if (aggs.isEmpty()) {
-            out.println("  Scanned " + r.scanned + " stored trade(s) over " + span + " in " + when + "; "
-                    + (r.truncated ? "showing the first " + r.rows.size() + " that match (more do; raise LIMIT or narrow"
-                    + " the range)." : r.matched + " match."));
             for (Row row : r.rows) {
                 DataPoint p = row.point();
-                out.printf("  %8d  %s  %-7s %-4s $%-10.2f qty=%d%n", row.seq(), time(p.getTimestampMillis()),
+                out.printf("  %8d  %s  %-5s %-4s $%-10.2f qty=%d%n", row.seq(), time(p.getTimestampMillis()),
                         p.getSymbol(), p.getSide(), p.getPrice(), p.getQuantity());
             }
+            out.println(r.truncated ? "(first " + r.rows.size() + " shown, more match; raise LIMIT, " + ms + ")"
+                                    : "(" + r.matched + " trade(s), " + ms + ")");
             return;
         }
-        out.println("  Scanned " + r.scanned + " stored trade(s) over " + span + " in " + when + "; "
-                + r.matched + " match.");
+        int hidden = 0;
         if (groupBy == null) {
             StringBuilder line = new StringBuilder("  ");
             for (int i = 0; i < r.aggregators.size(); i++) {
@@ -170,13 +170,19 @@ public final class DiskQuery {
                 line.append(a.describe()).append(" = ").append(Shell.fmt(a.result()));
             }
             out.println(line);
-            return;
+        } else {
+            hidden = printTable(r, out);
         }
-        printTable(r, out);
+        out.println("(" + r.matched + " trade(s) matched" + (hidden > 0 ? "; " + hidden + " more group(s), raise LIMIT" : "")
+                + ", " + ms + ")");
     }
 
-    /** GROUP BY: one row per group, one column per aggregate. Every aggregator saw the same points, so they share groups. */
-    private void printTable(Result r, PrintStream out) {
+    /**
+     * GROUP BY: one row per group, one column per aggregate. Every aggregator
+     * saw the same points, so they share groups. Returns how many groups
+     * LIMIT left out.
+     */
+    private int printTable(Result r, PrintStream out) {
         List<String> header = new ArrayList<>();
         header.add(groupBy.label());
         SortedMap<String, List<String>> rows = new TreeMap<>();
@@ -187,10 +193,7 @@ public final class DiskQuery {
                 rows.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(Shell.fmt(e.getValue()));
             }
         }
-        if (rows.isEmpty()) {
-            out.println("  (no trades match, so there are no groups)");
-            return;
-        }
+        if (rows.isEmpty()) return 0;
         int max = limit();
         List<List<String>> shown = new ArrayList<>();
         for (Map.Entry<String, List<String>> e : rows.entrySet()) {
@@ -210,9 +213,7 @@ public final class DiskQuery {
         for (int i = 0; i < width.length; i++) rule.append(i == 0 ? "" : "  ").append("-".repeat(width[i]));
         out.println(rule);
         for (List<String> row : shown) out.println(tableLine(row, width));
-        if (rows.size() > shown.size()) {
-            out.println("  ... " + (rows.size() - shown.size()) + " more group(s); raise LIMIT or narrow the range.");
-        }
+        return rows.size() - shown.size();
     }
 
     /** The group column left-aligned, the numbers right-aligned. */

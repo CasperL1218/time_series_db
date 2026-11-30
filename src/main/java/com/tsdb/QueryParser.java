@@ -12,14 +12,14 @@ import java.util.regex.Pattern;
 /**
  * Parses the clauses of the shell's SELECT and ALSO statements:
  * <pre>
- *   SELECT ( * | aggregates ) [FROM source] [WHERE condition] [GROUP BY group] [LIMIT n]
+ *   SELECT ( * | aggregates ) FROM source [WHERE condition] [GROUP BY group] [LIMIT n]
  *   ALSO [SELECT aggregates] [WHERE condition] [GROUP BY group] [LIMIT n]   -- at least one clause
  *
  *   aggregates := aggregate ( , aggregate )*
- *   aggregate  := ( AVERAGE | AVG | SUM | MIN | MAX | OPEN | CLOSE ) [price | qty]  |  COUNT
- *   source     := WINDOW                                -- the live window (the default)
+ *   aggregate  := ( AVG | SUM | MIN | MAX | OPEN | CLOSE ) ( price | qty )  |  COUNT(*)
+ *   source     := LOCAL                                 -- the live window, in memory
  *               | DISK [ LAST duration | SINCE time | BETWEEN time AND time ]
- *   group      := part ( , part )*      part := symbol | ticker | side | BUCKET(duration)
+ *   group      := part ( , part )*      part := ticker | side | BUCKET(duration)
  * </pre>
  * Clauses go in that order. Durations and times are {@link TimeLiterals}.
  * Nothing here touches the engines or the store: the result is a
@@ -28,8 +28,7 @@ import java.util.regex.Pattern;
 public final class QueryParser {
 
     /** Every aggregate name, for spotting one that is in the wrong place. */
-    public static final Set<String> AGGREGATES = Set.of(
-            "AVERAGE", "AVG", "SUM", "MIN", "MAX", "OPEN", "CLOSE", "COUNT");
+    public static final Set<String> AGGREGATES = Set.of("AVG", "SUM", "MIN", "MAX", "OPEN", "CLOSE", "COUNT");
 
     private static final Pattern SELECT_KEYWORD = Pattern.compile("^SELECT(?:\\s|$)", Pattern.CASE_INSENSITIVE);
     private static final Pattern WHERE = Pattern.compile("(?:^|\\s)WHERE(?:\\s|$)", Pattern.CASE_INSENSITIVE);
@@ -42,17 +41,19 @@ public final class QueryParser {
             "(?:^|\\s)(?:SELECT|" + String.join("|", AGGREGATES) + ")\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern AND = Pattern.compile("\\s+AND\\s+", Pattern.CASE_INSENSITIVE);
     private static final Pattern AND_OR = Pattern.compile("\\s+(?:AND|OR)\\s+", Pattern.CASE_INSENSITIVE);
-    private static final Pattern SYMBOL_CONDITION = Pattern.compile(
-            "^\\s*(?:symbol|ticker)\\s*(?:==|!=|=)\\s*['\"]?([A-Za-z]+)['\"]?\\s*$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern AGGREGATE = Pattern.compile("^\\s*([A-Za-z]+)(?:\\s+([A-Za-z]+))?\\s*$");
+    private static final Pattern TICKER_CONDITION = Pattern.compile(
+            "^\\s*ticker\\s*(?:==|!=|=)\\s*['\"]?([A-Za-z]+)['\"]?\\s*$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern AGGREGATE = Pattern.compile("^\\s*([A-Za-z]+)\\s*\\(\\s*([A-Za-z]*|\\*)\\s*\\)\\s*$");
     private static final Pattern BUCKET = Pattern.compile("^BUCKET\\s*\\(\\s*([^)]*?)\\s*\\)$", Pattern.CASE_INSENSITIVE);
+    private static final String AGGREGATE_FORMS = "e.g. AVG(price), MAX(qty), COUNT(*)";
+    private static final String FROM_HINT = "FROM LOCAL (the live window) or FROM DISK (the stored trades)";
 
     private QueryParser() {}
 
     /** Where a query reads its trades from. */
     public enum Source {
-        /** The live sliding window, in memory; the query is standing and WINDOW watches it. */
-        WINDOW,
+        /** The live sliding window, in memory; the query is standing and VIEW watches it. */
+        LOCAL,
         /** The stored log; the query runs once over a scan of it. */
         DISK
     }
@@ -98,7 +99,7 @@ public final class QueryParser {
 
     /** The clauses of a SELECT or ALSO statement; null where a clause was left out. */
     public static final class Clauses {
-        public Source source;                     // SELECT only; WINDOW if FROM was left out
+        public Source source;                     // SELECT only (required there); null for ALSO
         public TimeRange range;                   // only with FROM DISK; null = the whole log
         public List<Supplier<Aggregator>> select; // an empty list for SELECT *
         public Filter where;
@@ -137,11 +138,11 @@ public final class QueryParser {
             select = rest.substring(0, w.start()).trim();
             String condition = rest.substring(w.end());
             if (AGGREGATE_NAME.matcher(condition).find()) {
-                throw new IllegalArgumentException("Aggregates go after SELECT, before WHERE,"
-                        + " e.g. SELECT AVERAGE WHERE side = BUY GROUP BY symbol;");
+                throw new IllegalArgumentException("Aggregates go after SELECT, before FROM,"
+                        + " e.g. SELECT AVG(price) FROM LOCAL WHERE side = BUY;");
             }
             if (FROM.matcher(condition).find()) {
-                throw new IllegalArgumentException("FROM goes before WHERE, e.g. SELECT COUNT FROM DISK WHERE ticker = AAPL;");
+                throw new IllegalArgumentException("FROM goes before WHERE, e.g. SELECT COUNT(*) FROM DISK WHERE ticker = AAPL;");
             }
             if (WHERE.matcher(condition).find()) {
                 throw new IllegalArgumentException("WHERE appears twice; join conditions with AND / OR");
@@ -157,7 +158,7 @@ public final class QueryParser {
             parseSource(select.substring(f.end()), c);
             select = select.substring(0, f.start()).trim();
         } else if (!also) {
-            c.source = Source.WINDOW;
+            throw new IllegalArgumentException("SELECT needs " + FROM_HINT + ", e.g. SELECT COUNT(*) FROM LOCAL;");
         }
 
         if (also) {
@@ -192,25 +193,25 @@ public final class QueryParser {
         return n;
     }
 
-    /** "DISK LAST 10m", "WINDOW", ... -> c.source and c.range. */
+    /** "DISK LAST 10m", "LOCAL", ... -> c.source and c.range. */
     private static void parseSource(String text, Clauses c) {
         String t = text.trim();
         String[] words = t.split("\\s+", 2);
         String range = words.length > 1 ? words[1].trim() : "";
         switch (words[0].toUpperCase(Locale.ROOT)) {
-            case "WINDOW":
+            case "LOCAL":
                 if (!range.isEmpty()) {
-                    throw new IllegalArgumentException("A time range needs FROM DISK; the window's range is its size."
-                            + " e.g. SELECT COUNT FROM DISK " + range + ";");
+                    throw new IllegalArgumentException("A time range needs FROM DISK; the live window's range is its size."
+                            + " e.g. SELECT COUNT(*) FROM DISK " + range + ";");
                 }
-                c.source = Source.WINDOW;
+                c.source = Source.LOCAL;
                 return;
             case "DISK":
                 c.source = Source.DISK;
                 c.range = range.isEmpty() ? null : parseRange(range);
                 return;
             default:
-                throw new IllegalArgumentException("FROM is followed by WINDOW (the live window) or DISK (the stored trades),"
+                throw new IllegalArgumentException("FROM is followed by LOCAL (the live window) or DISK (the stored trades),"
                         + " got '" + (t.isEmpty() ? "nothing" : words[0]) + "'");
         }
     }
@@ -242,8 +243,8 @@ public final class QueryParser {
 
     private static List<Supplier<Aggregator>> parseSelectList(String text) {
         if (text.isBlank()) {
-            throw new IllegalArgumentException("SELECT needs * or aggregates, e.g. SELECT * WHERE ticker = AAPL;"
-                    + " or SELECT AVERAGE, COUNT;");
+            throw new IllegalArgumentException("SELECT needs * or aggregates, e.g. SELECT * FROM LOCAL;"
+                    + " or SELECT AVG(price), COUNT(*) FROM LOCAL;");
         }
         List<Supplier<Aggregator>> out = new ArrayList<>();
         for (String part : text.split(",", -1)) out.add(parseAggregate(part));
@@ -251,8 +252,8 @@ public final class QueryParser {
     }
 
     /**
-     * "AVERAGE, MAX qty, COUNT [GROUP BY symbol]" -> one factory per aggregate.
-     * The field defaults to price; GROUP BY applies to every aggregate in the list.
+     * "AVG(price), MAX(qty), COUNT(*) [GROUP BY ticker]" -> one factory per
+     * aggregate; GROUP BY applies to every aggregate in the list.
      */
     public static List<Supplier<Aggregator>> parseAggregates(String text) {
         GroupKey by = null;
@@ -264,10 +265,10 @@ public final class QueryParser {
         return grouped(parseSelectList(text), by);
     }
 
-    /** The parts after GROUP BY: symbol (or ticker), side and BUCKET(duration), separated by commas. */
+    /** The parts after GROUP BY: ticker, side and BUCKET(duration), separated by commas. */
     static GroupKey parseGroupBy(String text) {
-        String hint = " e.g. SELECT AVERAGE, COUNT GROUP BY symbol; or SELECT OPEN, CLOSE GROUP BY BUCKET(1m), symbol;";
-        if (text.isBlank()) throw new IllegalArgumentException("GROUP BY needs symbol, ticker, side or BUCKET(<duration>)," + hint);
+        String hint = " e.g. GROUP BY ticker or GROUP BY BUCKET(1m), ticker";
+        if (text.isBlank()) throw new IllegalArgumentException("GROUP BY needs ticker, side or BUCKET(<duration>)," + hint);
         GroupKey.Builder key = new GroupKey.Builder();
         for (String part : text.split(",", -1)) {
             String p = part.trim();
@@ -277,13 +278,12 @@ public final class QueryParser {
                 continue;
             }
             if (!p.matches("[A-Za-z]+")) {
-                throw new IllegalArgumentException("GROUP BY goes last (before LIMIT), followed by symbol, ticker, side"
+                throw new IllegalArgumentException("GROUP BY goes last (before LIMIT), followed by ticker, side"
                         + " or BUCKET(<duration>)," + hint);
             }
             FieldFilter.Field field = FieldFilter.Field.fromName(p);
             if (field.numeric) {
-                throw new IllegalArgumentException("GROUP BY needs symbol (or ticker), side or BUCKET(<duration>), got "
-                        + field.label());
+                throw new IllegalArgumentException("GROUP BY needs ticker, side or BUCKET(<duration>), got " + field.label());
             }
             key.field(field);
         }
@@ -298,21 +298,21 @@ public final class QueryParser {
         return out;
     }
 
-    /** "AVERAGE", "MAX qty", "COUNT" -> a factory for that aggregate. */
+    /** "AVG(price)", "MAX(qty)", "COUNT(*)" -> a factory for that aggregate. */
     private static Supplier<Aggregator> parseAggregate(String part) {
         if (part.isBlank()) throw new IllegalArgumentException("Missing an aggregate between commas");
         Matcher m = AGGREGATE.matcher(part);
         if (!m.matches()) {
-            throw new IllegalArgumentException("Can't read '" + part.trim() + "'. Expected e.g. AVERAGE, MAX qty, COUNT");
+            throw new IllegalArgumentException("Can't read '" + part.trim() + "'. Write aggregates as " + AGGREGATE_FORMS);
         }
         String name = m.group(1).toUpperCase(Locale.ROOT);
+        String arg = m.group(2);
         if (name.equals("COUNT")) {
-            if (m.group(2) != null) throw new IllegalArgumentException("COUNT takes no field, just COUNT");
+            if (!arg.equals("*")) throw new IllegalArgumentException("COUNT counts trades: write COUNT(*)");
             return CountAgg::new;
         }
         Function<FieldFilter.Field, Aggregator> make;
         switch (name) {
-            case "AVERAGE":
             case "AVG":   make = AvgAgg::new; break;
             case "SUM":   make = SumAgg::new; break;
             case "MIN":   make = MinAgg::new; break;
@@ -321,9 +321,12 @@ public final class QueryParser {
             case "CLOSE": make = CloseAgg::new; break;
             default:
                 throw new IllegalArgumentException("Unknown aggregate '" + m.group(1)
-                        + "'. Expected AVERAGE, SUM, MIN, MAX, OPEN, CLOSE or COUNT");
+                        + "'. Expected AVG, SUM, MIN, MAX, OPEN, CLOSE or COUNT");
         }
-        FieldFilter.Field field = m.group(2) == null ? FieldFilter.Field.PRICE : FieldFilter.Field.fromName(m.group(2));
+        if (arg.isEmpty() || arg.equals("*")) {
+            throw new IllegalArgumentException(name + " needs a field: " + name + "(price) or " + name + "(qty)");
+        }
+        FieldFilter.Field field = FieldFilter.Field.fromName(arg);
         if (!field.numeric) {
             throw new IllegalArgumentException(name + " needs a numeric field (price or qty), got " + field.label());
         }
@@ -340,7 +343,7 @@ public final class QueryParser {
         }
         Filter filter = FilterParser.parse(text);
         for (String condition : AND_OR.split(text)) {
-            Matcher m = SYMBOL_CONDITION.matcher(condition);
+            Matcher m = TICKER_CONDITION.matcher(condition);
             if (m.matches() && !FinancialDataGenerator.SYMBOLS.contains(m.group(1).toUpperCase(Locale.ROOT))) {
                 throw new IllegalArgumentException("Unknown ticker '" + m.group(1) + "'. Expected one of "
                         + String.join(", ", FinancialDataGenerator.SYMBOLS));
@@ -360,7 +363,7 @@ public final class QueryParser {
         return new AndFilter(parts);
     }
 
-    /** "SELECT AVERAGE price, COUNT", from the aggregates before GROUP BY; "SELECT *" if there are none. */
+    /** "SELECT AVG(price), COUNT(*)", from the aggregates before GROUP BY; "SELECT *" if there are none. */
     public static String describeSelect(List<Supplier<Aggregator>> aggs) {
         if (aggs.isEmpty()) return "SELECT *";
         StringBuilder sb = new StringBuilder("SELECT ");

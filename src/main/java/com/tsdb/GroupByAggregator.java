@@ -7,7 +7,7 @@ import java.util.function.Supplier;
 
 /**
  * Runs one inner aggregator per distinct group key, e.g. the shell's
- * {@code AVERAGE GROUP BY symbol} or {@code OPEN GROUP BY BUCKET(1m), symbol}
+ * {@code AVG(price) ... GROUP BY ticker} or {@code OPEN(price) ... GROUP BY BUCKET(1m), ticker}
  * (see {@link GroupKey}).
  *
  * Groups appear when their first point enters the window and disappear when
@@ -32,7 +32,7 @@ public final class GroupByAggregator implements Aggregator {
     private final SortedMap<String, Group> groups = new TreeMap<>();
 
     /**
-     * @param groupField the text field to group on (symbol or side)
+     * @param groupField the text field to group on (ticker or side)
      * @param factory    creates a fresh inner aggregator for each new group
      */
     public GroupByAggregator(FieldFilter.Field groupField, Supplier<Aggregator> factory) {
@@ -86,7 +86,7 @@ public final class GroupByAggregator implements Aggregator {
         return Collections.unmodifiableSortedMap(out);
     }
 
-    /** The aggregate inside each group, e.g. "AVERAGE price". */
+    /** The aggregate inside each group, e.g. "AVG(price)". */
     public String innerLabel() {
         return innerLabel;
     }

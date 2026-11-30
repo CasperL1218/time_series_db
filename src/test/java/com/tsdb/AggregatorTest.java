@@ -145,7 +145,7 @@ public class AggregatorTest {
         check("groupby: evicted point leaves its group", g.results(), Map.of("AAPL", 20.0, "NVDA", 100.0, "MSFT", 7.0));
         e.processUpdate(dp(5, "MSFT", 9, 1)); // evicts NVDA@100, last of its group
         check("groupby: empty group disappears", g.results(), Map.of("AAPL", 20.0, "MSFT", 8.0));
-        check("groupby: describe", g.describe(), "AVERAGE price GROUP BY symbol");
+        check("groupby: describe", g.describe(), "AVG(price) GROUP BY ticker");
         boolean threw = false;
         try { g.result(); } catch (UnsupportedOperationException ex) { threw = true; }
         check("groupby: result() refuses, use results()", threw, true);
@@ -172,38 +172,44 @@ public class AggregatorTest {
         check("groupby: random stream matches brute force", firstMismatch, null);
     }
 
-    /** The shell's aggregate syntax, e.g. "AVERAGE, MAX qty, COUNT GROUP BY symbol". */
+    /** The shell's aggregate syntax, e.g. "AVG(price), MAX(qty), COUNT(*) GROUP BY ticker". */
     private static void testParser() {
-        List<Aggregator> aggs = build(" average , max qty, COUNT, avg quantity ");
+        List<Aggregator> aggs = build(" avg(price) , max( qty ), COUNT(*), AVG(qty) ");
         check("parser: four aggregates", describeAll(aggs),
-                List.of("AVERAGE price", "MAX quantity", "COUNT", "AVERAGE quantity"));
+                List.of("AVG(price)", "MAX(qty)", "COUNT(*)", "AVG(qty)"));
         check("parser: types", aggs.get(0) instanceof AvgAgg && aggs.get(1) instanceof MaxAgg
                 && aggs.get(2) instanceof CountAgg, true);
-        check("parser: sum and min", describeAll(build("SUM quantity, MIN")), List.of("SUM quantity", "MIN price"));
-        check("parser: group by wraps each aggregate", describeAll(build("average, count group by Symbol")),
-                List.of("AVERAGE price GROUP BY symbol", "COUNT GROUP BY symbol"));
-        check("parser: group by ticker means symbol", describeAll(build("MAX qty GROUP BY ticker")),
-                List.of("MAX quantity GROUP BY symbol"));
-        check("parser: group by side", describeAll(build("max qty GROUP BY side")),
-                List.of("MAX quantity GROUP BY side"));
-        Supplier<Aggregator> count = QueryParser.parseAggregates("COUNT").get(0);
+        check("parser: sum and min", describeAll(build("SUM(qty), MIN(price)")), List.of("SUM(qty)", "MIN(price)"));
+        check("parser: open and close", describeAll(build("OPEN(price), close(qty)")), List.of("OPEN(price)", "CLOSE(qty)"));
+        check("parser: group by wraps each aggregate", describeAll(build("avg(price), count(*) group by Ticker")),
+                List.of("AVG(price) GROUP BY ticker", "COUNT(*) GROUP BY ticker"));
+        check("parser: group by side", describeAll(build("max(qty) GROUP BY side")),
+                List.of("MAX(qty) GROUP BY side"));
+        Supplier<Aggregator> count = QueryParser.parseAggregates("COUNT(*)").get(0);
         check("parser: each use gets a fresh aggregator", count.get() != count.get(), true);
     }
 
     private static void testParserBadInput() {
-        expectBad("MEDIAN", "unknown aggregate");
-        expectBad("AVERAGE symbol", "text field in numeric aggregate");
-        expectBad("AVERAGE volume", "unknown field");
-        expectBad("COUNT price", "count with field");
-        expectBad("AVERAGE,", "trailing comma");
-        expectBad("AVERAGE MAX", "missing comma");
-        expectBad("avg(price)", "old function-call syntax");
-        expectBad("AVERAGE GROUP BY price", "group by numeric field");
-        expectBad("AVERAGE GROUP BY sector", "group by unknown field");
-        expectBad("AVERAGE GROUP BY", "group by without a field");
-        expectBad("AVERAGE GROUP BY symbol, COUNT", "group by not last");
+        expectBad("MEDIAN(price)", "unknown aggregate");
+        expectBad("AVG(ticker)", "text field in numeric aggregate");
+        expectBad("AVG(volume)", "unknown field");
+        expectBad("AVG(quantity)", "second name for a field");
+        expectBad("AVERAGE(price)", "second name for an aggregate");
+        expectBad("COUNT(price)", "count with a field");
+        expectBad("COUNT", "count without (*)");
+        expectBad("AVG(price),", "trailing comma");
+        expectBad("AVG(price) MAX(price)", "missing comma");
+        expectBad("AVG price", "no parentheses");
+        expectBad("AVG", "no field at all");
+        expectBad("AVG()", "empty parentheses");
+        expectBad("AVG(*)", "star in a numeric aggregate");
+        expectBad("AVG(price) GROUP BY price", "group by numeric field");
+        expectBad("AVG(price) GROUP BY sector", "group by unknown field");
+        expectBad("AVG(price) GROUP BY symbol", "group by second name for ticker");
+        expectBad("AVG(price) GROUP BY", "group by without a field");
+        expectBad("AVG(price) GROUP BY ticker, COUNT(*)", "group by not last");
 
-        for (String name : List.of("FOO", "MEDIAN")) {
+        for (String name : List.of("FOO(price)", "MEDIAN(price)")) {
             try {
                 QueryParser.parseAggregates(name);
                 check("'" + name + "' is rejected", false, true);

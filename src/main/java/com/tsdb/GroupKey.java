@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.StringJoiner;
 
 /**
- * What a GROUP BY groups on: one or more parts, each a text field (symbol or
+ * What a GROUP BY groups on: one or more parts, each a text field (ticker or
  * side) or a time bucket ({@code BUCKET(1m)}). A point's key is its parts'
  * values joined by spaces, e.g. "2026-11-20 12:05:00 AAPL".
  *
@@ -41,7 +41,7 @@ public final class GroupKey {
         this.parts = List.copyOf(parts);
     }
 
-    /** Groups on one text field: symbol or side. */
+    /** Groups on one text field: ticker or side. */
     public static GroupKey of(FieldFilter.Field field) {
         return new Builder().field(field).build();
     }
@@ -51,13 +51,13 @@ public final class GroupKey {
         return new Builder().bucket(millis).build();
     }
 
-    /** Builds a key from parts in the order given, e.g. BUCKET(1m) then symbol. */
+    /** Builds a key from parts in the order given, e.g. BUCKET(1m) then ticker. */
     public static final class Builder {
         private final List<Part> parts = new ArrayList<>();
 
         public Builder field(FieldFilter.Field field) {
             if (field == null || field.numeric) {
-                throw new IllegalArgumentException("GROUP BY needs a text field (symbol or side), got "
+                throw new IllegalArgumentException("GROUP BY needs a text field (ticker or side), got "
                         + (field == null ? "null" : field.label()));
             }
             for (Part p : parts) {
@@ -116,7 +116,7 @@ public final class GroupKey {
         return false;
     }
 
-    /** As typed after GROUP BY, e.g. "BUCKET(1m), symbol". */
+    /** As typed after GROUP BY, e.g. "BUCKET(1m), ticker". */
     public String label() {
         StringJoiner out = new StringJoiner(", ");
         for (Part p : parts) out.add(p.field == null ? "BUCKET(" + TimeLiterals.formatDuration(p.bucketMillis) + ")" : p.field.label());
