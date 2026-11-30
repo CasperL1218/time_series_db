@@ -1,5 +1,7 @@
 package com.tsdb;
 
+import com.tsdb.data.DataPoint;
+import com.tsdb.shell.Databases;
 import com.tsdb.storage.DiskStore;
 
 import java.io.IOException;

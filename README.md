@@ -18,8 +18,8 @@ You need JDK 16 or newer. There are no other dependencies and no build tool.
 
 ```bash
 rm -rf out && javac -d out $(find src/main/java src/test/java -name "*.java")
-java -cp out com.tsdb.Shell                 # databases live in ./data
-java -cp out com.tsdb.Shell --data-dir tmp  # or somewhere else
+java -cp out com.tsdb.shell.Shell                 # databases live in ./data
+java -cp out com.tsdb.shell.Shell --data-dir tmp  # or somewhere else
 ```
 
 PowerShell build:
@@ -71,36 +71,39 @@ A new run continues each ticker's price from its last stored one, so prices
 don't jump between runs. Trades stored directly in the data directory by an
 older version (before named databases) are moved into `main` on first start.
 
-### Engine (`com.tsdb`)
+### Engine
 
 Each trade goes through **filter → window → aggregates**:
 
-- **`DataPoint`**: an immutable trade with a timestamp, ticker, price, qty
-  and side (BUY/SELL).
-- **`FinancialDataGenerator`**: trades for AAPL, MSFT, GOOG, NVDA, AMZN and
-  TSLA. Each price does a ±$1 random walk, and the generator keeps its own
-  simulated clock.
-- **`StreamEngine`**: runs one trade through the filter, the window and the
-  aggregators.
-- **Windows:**
+- **`data`:**
+  - `DataPoint` is an immutable trade with a timestamp, ticker, price, qty
+    and side (BUY/SELL).
+  - `FinancialDataGenerator` makes trades for AAPL, MSFT, GOOG, NVDA, AMZN
+    and TSLA. Each price does a ±$1 random walk, and the generator keeps its
+    own simulated clock.
+- **`engine`:**
+  - `StreamEngine` runs one trade through the filter, the window and the
+    aggregators.
   - `CountWindow` keeps the last N trades.
   - `TimeWindow` keeps the last T seconds, measured by trade timestamps, not
     the wall clock.
-  - `add()` returns what it evicted, so the aggregates can subtract it.
-- **Filters:** `FieldFilter` (one comparison) and `AndFilter` / `OrFilter`,
+  - A window's `add()` returns what it evicted, so the aggregates can
+    subtract it.
+- **`filter`:** `FieldFilter` (one comparison) and `AndFilter` / `OrFilter`,
   built by `FilterParser`.
-- **Aggregates:** each gets `onInsert` and `onEvict` calls.
+- **`aggregate`:** each aggregate gets `onInsert` and `onEvict` calls.
   - `CountAgg`, `SumAgg` and `AvgAgg` cost O(1) per trade.
   - `MinAgg` and `MaxAgg` use a monotonic deque (amortised O(1)).
   - `OpenAgg` and `CloseAgg` give the first and last trade's value.
   - `GroupByAggregator` runs one copy per group. `GroupKey` defines the group:
     ticker, side and/or a time bucket.
-- **Queries:**
+- **`shell`:**
+  - `Shell` is the REPL.
   - `QueryParser` parses the statements.
   - `DiskQuery` runs a query over a database.
   - `Databases` opens, lists and drops the named databases.
   - `TimeLiterals` parses durations and times.
-  - `Shell` is the REPL.
+  - `Table` prints the ASCII result tables.
 
 ### Storage (`com.tsdb.storage`)
 
@@ -251,8 +254,10 @@ The tests are plain `main()` harnesses with no framework. Each one exits
 with status 1 on any failure.
 
 ```bash
-for t in WindowTest EngineContractTest FilterTest AggregatorTest QueryTest DatabasesTest; do java -cp out com.tsdb.$t | tail -1; done
-for t in RecordCodecTest SegmentTest DiskStoreTest StorageRoundTripTest; do java -cp out com.tsdb.storage.$t | tail -1; done
+for t in WindowTest EngineContractTest FilterTest AggregatorTest QueryTest DatabasesTest \
+         RecordCodecTest SegmentTest DiskStoreTest StorageRoundTripTest; do
+  java -cp out com.tsdb.$t | tail -1
+done
 ```
 
 | Test | Covers |
@@ -272,9 +277,14 @@ The storage tests use temporary directories and delete them afterwards.
 ## Layout
 
 ```
-src/main/java/com/tsdb/           shell, query parser, engine, windows, filters, aggregates, generator
-src/main/java/com/tsdb/storage/   the append-only log
-src/test/java/com/tsdb/...        test harnesses
+src/main/java/com/tsdb/
+  data/        DataPoint, FinancialDataGenerator
+  engine/      StreamEngine, Window, CountWindow, TimeWindow
+  filter/      Filter, FieldFilter, AndFilter, OrFilter, FilterParser
+  aggregate/   Aggregator and the aggregates, GroupByAggregator, GroupKey
+  shell/       Shell, QueryParser, DiskQuery, Databases, TimeLiterals, Table
+  storage/     the append-only log (DiskStore, Segment, RecordCodec, ...)
+src/test/java/com/tsdb/           every test, in one folder
 data/<database>/                  one directory per database (git-ignored)
 out/                              compiled classes (git-ignored)
 ```
