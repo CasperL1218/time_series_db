@@ -1,9 +1,9 @@
 package com.tsdb;
 
 /**
- * Base for aggregators over one numeric field (price or quantity) of each
+ * Base for aggregators over one numeric field (price or qty) of each
  * {@link DataPoint}. Subclasses maintain their running state; this class
- * owns the field choice, the value lookup and the "NAME field" label.
+ * owns the field choice, the value lookup and the "NAME(field)" label.
  */
 abstract class FieldAggregator implements Aggregator {
 
@@ -11,13 +11,13 @@ abstract class FieldAggregator implements Aggregator {
 
     protected FieldAggregator(FieldFilter.Field field) {
         if (field == null || !field.numeric) {
-            throw new IllegalArgumentException(name() + " needs a numeric field (price or quantity), got "
+            throw new IllegalArgumentException(name() + " needs a numeric field (price or qty), got "
                     + (field == null ? "null" : field.label()));
         }
         this.field = field;
     }
 
-    /** The aggregate's name, as typed in the shell, e.g. "AVERAGE". */
+    /** The aggregate's name, as typed in the shell, e.g. "AVG". */
     protected abstract String name();
 
     /** The numeric value of this aggregator's field for the given point. */
@@ -31,6 +31,6 @@ abstract class FieldAggregator implements Aggregator {
 
     @Override
     public String describe() {
-        return name() + " " + field.label();
+        return name() + "(" + field.label() + ")";
     }
 }

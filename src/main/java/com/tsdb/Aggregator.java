@@ -21,6 +21,6 @@ public interface Aggregator {
     /** Current value over the window; Double.NaN if the window is empty. */
     double result();
 
-    /** Display label, e.g. "AVERAGE price". */
+    /** Display label, e.g. "AVG(price)". */
     String describe();
 }
