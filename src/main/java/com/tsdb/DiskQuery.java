@@ -17,9 +17,9 @@ import java.util.TreeMap;
 import java.util.function.Supplier;
 
 /**
- * A query over the stored log: {@code SELECT ... FROM DISK [range] [WHERE ...]
- * [GROUP BY ...] [LIMIT n]}. Unlike a live query it doesn't stand: run()
- * scans the store once and returns the answer.
+ * A query over a stored database: {@code SELECT ... FROM <database> [range]
+ * [WHERE ...] [GROUP BY ...] [LIMIT n]}. Unlike a live query it doesn't
+ * stand: run() scans the database's store once and returns the answer.
  *
  * It runs the same filter and aggregators as the live engine, through one
  * sequential scan. The time range is pushed down to the store, whose
@@ -37,17 +37,20 @@ public final class DiskQuery {
 
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
 
+    private final String database;                  // the name it reads, for describe(); the caller opens it
     private final QueryParser.TimeRange range;     // null = the whole log
     private final Filter filter;
     private final List<Supplier<Aggregator>> aggs; // before GROUP BY; empty = SELECT *
     private final GroupKey groupBy;                 // null = no GROUP BY
     private final Integer limit;                    // null = DEFAULT_LIMIT
 
-    public DiskQuery(QueryParser.TimeRange range, Filter filter, List<Supplier<Aggregator>> aggs,
+    public DiskQuery(String database, QueryParser.TimeRange range, Filter filter, List<Supplier<Aggregator>> aggs,
                      GroupKey groupBy, Integer limit) {
         if (groupBy != null && aggs.isEmpty()) {
-            throw new IllegalArgumentException("GROUP BY needs aggregates, e.g. SELECT AVG(price), COUNT(*) FROM DISK GROUP BY ticker;");
+            throw new IllegalArgumentException("GROUP BY needs aggregates, e.g. SELECT AVG(price), COUNT(*) FROM "
+                    + database + " GROUP BY ticker;");
         }
+        this.database = database;
         this.range = range;
         this.filter = filter == null ? Filter.ACCEPT_ALL : filter;
         this.aggs = List.copyOf(aggs);
@@ -55,9 +58,14 @@ public final class DiskQuery {
         this.limit = limit;
     }
 
-    /** From a SELECT ... FROM DISK statement's clauses. */
+    /** From a SELECT ... FROM <database> statement's clauses. */
     public static DiskQuery of(QueryParser.Clauses c) {
-        return new DiskQuery(c.range, c.where, c.select, c.groupBy, c.limit);
+        return new DiskQuery(c.database, c.range, c.where, c.select, c.groupBy, c.limit);
+    }
+
+    /** The database it reads. */
+    public String database() {
+        return database;
     }
 
     /** ALSO: this query's filter AND the new condition, its aggregates plus the new ones; GROUP BY and LIMIT replace. */
@@ -65,16 +73,16 @@ public final class DiskQuery {
         Filter f = c.where == null ? filter : QueryParser.and(filter, c.where);
         List<Supplier<Aggregator>> a = new ArrayList<>(aggs);
         if (c.select != null) a.addAll(c.select);
-        return new DiskQuery(range, f, a, c.groupBy != null ? c.groupBy : groupBy, c.limit != null ? c.limit : limit);
+        return new DiskQuery(database, range, f, a, c.groupBy != null ? c.groupBy : groupBy, c.limit != null ? c.limit : limit);
     }
 
     public int limit() {
         return limit == null ? DEFAULT_LIMIT : limit;
     }
 
-    /** As a statement, e.g. "SELECT COUNT(*) FROM DISK LAST 10m WHERE ticker=AAPL GROUP BY side". */
+    /** As a statement, e.g. "SELECT COUNT(*) FROM main LAST 10m WHERE ticker=AAPL GROUP BY side". */
     public String describe() {
-        StringBuilder sb = new StringBuilder(QueryParser.describeSelect(aggs)).append(" FROM DISK");
+        StringBuilder sb = new StringBuilder(QueryParser.describeSelect(aggs)).append(" FROM ").append(database);
         if (range != null) sb.append(' ').append(range);
         if (filter != Filter.ACCEPT_ALL) sb.append(" WHERE ").append(filter.describe());
         if (groupBy != null) sb.append(" GROUP BY ").append(groupBy.label());

@@ -35,18 +35,18 @@ import java.util.function.Supplier;
  *       only defines what to look at; VIEW watches it live (the matching
  *       trades, or an aggregate line whenever a value changes) until Enter
  *       (an empty line) or the next statement.</li>
- *   <li>FROM DISK [LAST d | SINCE t | BETWEEN t1 AND t2]: a one-off scan of
- *       the stored log (see {@link DiskQuery}), printed once.</li>
+ *   <li>FROM &lt;database&gt; [LAST d | BETWEEN t1 AND t2]: a one-off
+ *       scan of a stored database (see {@link DiskQuery}), printed once.</li>
  * </ul>
  * The live path never reads the disk, so the store's speed never slows it;
- * the disk is only read by FROM DISK, STORAGE and, once, by GENERATION START
+ * the disk is only read by database queries, SHOW DATABASES and, once, by GENERATION START
  * when it fills the new window from the log.
  *
  * Statements (keywords are case-insensitive; the clause grammar is in {@link QueryParser}):
  * <pre>
- *   GENERATION START window=&lt;count|time&gt; size=&lt;n&gt; [interval=&lt;ms&gt;] [events=&lt;n&gt;] [preload=on|off];
+ *   GENERATION START db=&lt;name&gt; window=&lt;count|time&gt; size=&lt;n&gt; [interval=&lt;ms&gt;] [events=&lt;n&gt;];
  *                         start generating trades in the background (labels in any order)
- *   SELECT * | aggregates FROM LOCAL | FROM DISK [range] [WHERE condition]
+ *   SELECT * | aggregates FROM LOCAL | FROM database [range] [WHERE condition]
  *          [GROUP BY ticker|side|BUCKET(d), ...] [LIMIT n];
  *                         a new query. Aggregates are AVG | SUM | MIN | MAX | OPEN | CLOSE
  *                         (price|qty) and COUNT(*), separated by commas
@@ -57,7 +57,8 @@ import java.util.function.Supplier;
  *   CHANGELOG;            watch it as a log of changes instead
  *   (Enter)               stop watching; the generator keeps running
  *   GENERATION STOP;      stop the generator; the window can still be queried
- *   STORAGE;              the disk store's record and segment counts
+ *   SHOW DATABASES;       the databases, with their trade counts and sizes
+ *   DROP DATABASE name;   delete a database
  *   HELP;  EXIT
  * </pre>
  * The condition uses the FilterParser syntax (ticker = AAPL, price < 200,
@@ -69,13 +70,14 @@ import java.util.function.Supplier;
  * SELECT rebuilds the live query from the first engine, so it sees the whole
  * window; ALSO rebuilds it from the query's own contents.
  *
- * Before the engines see a trade, it is appended to a DiskStore in the data
- * directory, so every trade ever generated survives a restart, not just the
+ * Each database is a DiskStore in its own subdirectory of the data
+ * directory (see {@link Databases}); GENERATION START's db= (required)
+ * picks which one a run writes to. Before the engines see a trade, it is
+ * appended to that store, so every trade ever generated survives a restart, not just the
  * window's. The append happens outside the lock, since it may fsync. A new
  * run's clock starts no earlier than the newest stored trade, so the log
- * stays in time order across runs; with preload (the default) its window
- * starts out holding the newest stored trades and its prices continue from
- * the last stored ones. The generator is stopped with a flag, never an
+ * stays in time order across runs, and each ticker's price continues from
+ * its last stored one. The window starts empty: LOCAL is this run's trades. The generator is stopped with a flag, never an
  * interrupt: an interrupt would close the store's files (see DiskStore).
  *
  * Usage:
@@ -83,12 +85,14 @@ import java.util.function.Supplier;
  */
 public class Shell {
 
-    private static final Set<String> GENERATE_LABELS = Set.of("window", "size", "interval", "events", "preload");
+    private static final Set<String> GENERATE_LABELS = Set.of("window", "size", "interval", "events", "db");
     private static final String GENERATE_USAGE =
-            "Usage: GENERATION START window=<count|time> size=<n> [interval=<ms>] [events=<n>] [preload=on|off];";
-    private static final int PRICE_LOOKBACK = 10_000; // stored trades read to find each symbol's last price
+            "Usage: GENERATION START db=<name> window=<count|time> size=<n> [interval=<ms>] [events=<n>];";
+    private static final int PRICE_LOOKBACK = 10_000; // stored trades read to find each ticker's last price
 
-    private final DiskStore store;            // every trade, appended before the engines see it; thread-safe itself
+    private final Databases dbs;              // the named databases under the data directory; prompt thread only
+    private DiskStore store;                  // the database the current (or last) run writes to; null before the first
+    private String storeName;                 // its name
     private final Object pause = new Object(); // the generator waits on it between trades; stopGenerator notifies it
     private volatile boolean stopRequested;    // GENERATION STOP / EXIT: the generator ends after its current trade
 
@@ -107,18 +111,16 @@ public class Shell {
     private Map<String, String> lastGroups = new HashMap<>(); // with GROUP BY: each group's values printed last
     private boolean changelog;                // the live view is CHANGELOG (a row per change), not VIEW (snapshots)
     private String lastSnapshot;              // VIEW: the table printed last, so an unchanged state isn't reprinted
-    private long lastSnapshotNanos;           // VIEW: when it was printed, for printing at most once a second
-    private boolean snapshotDue;              // VIEW: something changed since then that isn't printed yet
     private String windowLabel = "";          // e.g. "last 10 trades", for the live views' headers
     private boolean running;                  // the generator is still producing; unlike generator.isAlive(),
                                               // it turns false inside the lock, before the thread winds down
     private long generated;
     private Thread generator;
-    private DiskQuery diskQuery;              // the last FROM DISK query, for ALSO; prompt thread only
+    private DiskQuery diskQuery;              // the last database query, for ALSO; prompt thread only
     private boolean lastWasDisk;              // ALSO refines diskQuery, not the live query; prompt thread only
 
-    private Shell(DiskStore store) {
-        this.store = store;
+    private Shell(Databases dbs) {
+        this.dbs = dbs;
     }
 
     public static void main(String[] args) throws IOException {
@@ -131,19 +133,20 @@ public class Shell {
                 System.exit(2);
             }
         }
-        DiskStore store;
+        Databases dbs = new Databases(dataDir);
         try {
-            store = DiskStore.open(dataDir, DiskStore.Options.defaults());
+            if (dbs.moveOldLayout()) {
+                System.out.println("Moved the trades stored directly in " + dataDir + " into the database '"
+                        + Databases.DEFAULT + "'.");
+            }
+            List<String> names = dbs.names();
+            System.out.println("Databases in " + dataDir + ": " + (names.isEmpty() ? "none yet" : String.join(", ", names)));
         } catch (IOException e) {
-            System.out.println("Can't open storage in " + dataDir + ": " + reason(e));
+            System.out.println("Can't read the data directory " + dataDir + ": " + reason(e));
             System.exit(1);
             return;
         }
-        StoreStats s = store.stats();
-        System.out.println("Storage: " + dataDir + " (" + Table.count(s.totalRecords(), "trade") + " stored"
-                + (s.recoveredTornBytes() > 0 ? "; recovered " + Table.count(s.recoveredTornBytes(), "torn byte") : "")
-                + ")");
-        Shell shell = new Shell(store);
+        Shell shell = new Shell(dbs);
         try {
             shell.run();
         } finally { // EXIT, end of input, or an unexpected error
@@ -155,7 +158,7 @@ public class Shell {
     /** Reads lines until a ; ends a statement, then runs it. A line may also hold several statements. */
     private void run() throws IOException {
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
-        System.out.println("End statements with ;  Try GENERATION START window=count size=20;  HELP; for more, EXIT quits.\n");
+        System.out.println("End statements with ;  Try GENERATION START db=main window=count size=20;  HELP; for more, EXIT quits.\n");
         StringBuilder pending = new StringBuilder(); // the unfinished statement typed so far
         boolean watchedBefore = false;               // a live view was running when the pending statement began
         while (true) {
@@ -243,24 +246,22 @@ public class Shell {
                     watch(words[0].equalsIgnoreCase("CHANGELOG"));
                 }
                 return;
-            case "STORAGE":
-                noArguments(words);
-                printStorage();
+            case "SHOW":
+                if (words.length != 2 || !words[1].equalsIgnoreCase("DATABASES")) {
+                    throw new IllegalArgumentException("SHOW DATABASES; lists the databases");
+                }
+                showDatabases();
+                return;
+            case "DROP":
+                if (words.length != 3 || !words[1].equalsIgnoreCase("DATABASE")) {
+                    throw new IllegalArgumentException("DROP DATABASE <name>; deletes a database, e.g. DROP DATABASE main;");
+                }
+                dropDatabase(words[2]);
                 return;
             case "HELP":
                 noArguments(words);
                 printHelp();
                 return;
-            case "WINDOW":
-                throw new IllegalArgumentException("WINDOW; is now VIEW;");
-            case "GENERATE":
-                throw new IllegalArgumentException("GENERATE DATA is now GENERATION START, e.g. GENERATION START window=count size=20;");
-            case "STOP":
-                throw new IllegalArgumentException("STOP DATA is now GENERATION STOP; (Enter stops watching)");
-            case "FILTER":
-                throw new IllegalArgumentException("FILTER is now WHERE, e.g. SELECT * FROM LOCAL WHERE ticker = AAPL;");
-            case "AGGREGATE":
-                throw new IllegalArgumentException("Aggregates now go after SELECT, e.g. SELECT AVG(price), COUNT(*) FROM LOCAL;");
             case "WHERE":
             case "GROUP":
                 throw new IllegalArgumentException("Start with SELECT for a new query or ALSO to add to the current one,"
@@ -275,7 +276,7 @@ public class Shell {
 
     // ---- GENERATION START / GENERATION STOP ----
 
-    /** "GENERATION START window=count size=20 interval=400 events=100": labels in any order, spaces around = allowed. */
+    /** "GENERATION START db=main window=count size=20 interval=400 events=100": labels in any order, spaces around = allowed. */
     private void generate(String line) {
         String[] words = line.replaceAll("\\s*=\\s*", "=").split("\\s+");
         if (words.length < 2 || !words[1].equalsIgnoreCase("START")) throw new IllegalArgumentException(GENERATE_USAGE);
@@ -287,12 +288,13 @@ public class Shell {
                 throw new IllegalArgumentException("Parameters look like label=value, got '" + words[i] + "'. " + GENERATE_USAGE);
             }
             if (!GENERATE_LABELS.contains(label)) {
-                throw new IllegalArgumentException("Unknown parameter '" + kv[0] + "'. Expected window, size, interval or events");
+                throw new IllegalArgumentException("Unknown parameter '" + kv[0] + "'. Expected window, size, interval,"
+                        + " events or db");
             }
             if (params.put(label, kv[1]) != null) throw new IllegalArgumentException(label + " is given twice");
         }
-        if (!params.containsKey("window") || !params.containsKey("size")) {
-            throw new IllegalArgumentException("GENERATION START needs window and size. " + GENERATE_USAGE);
+        if (!params.containsKey("db") || !params.containsKey("window") || !params.containsKey("size")) {
+            throw new IllegalArgumentException("GENERATION START needs db, window and size. " + GENERATE_USAGE);
         }
         if (isRunning()) {
             throw new IllegalArgumentException("Already generating. GENERATION STOP; first to start over");
@@ -306,7 +308,7 @@ public class Shell {
         if (intervalMs < 0 || numEvents < 0) {
             throw new IllegalArgumentException("interval and events can't be negative");
         }
-        boolean preload = onOff(params, "preload", true);
+        String db = Databases.checkName(params.get("db"));
         Supplier<Window> factory;
         switch (params.get("window").toLowerCase(Locale.ROOT)) {
             case "count": factory = () -> new CountWindow((int) size); break;
@@ -315,31 +317,30 @@ public class Shell {
                 throw new IllegalArgumentException("window must be count or time, got '" + params.get("window") + "'");
         }
         Window window = factory.get();
+        try {
+            store = dbs.open(db, true); // the previous run, if any, has stopped, so nothing else writes to store
+            storeName = db;
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Can't open the database '" + db + "': " + reason(e));
+        }
 
         // Simulated clock advances intervalMs/2 .. 2*intervalMs per event, roughly tracking real time.
         // It starts no earlier than the newest stored trade, so the store's log never goes back in time.
         FinancialDataGenerator source = new FinancialDataGenerator(Math.max(System.currentTimeMillis(), store.lastTimestamp()),
                 Math.max(1, intervalMs / 2), Math.max(2, intervalMs * 2));
 
-        // preload: the run picks up where the stored log ends, with the window already holding the newest
-        // stored trades and each symbol's price continuing from its last stored one. A one-off read of at
-        // most <size> trades (plus PRICE_LOOKBACK for the prices); from then on the window is in memory only.
-        List<DataPoint> history = List.of();
-        if (preload) {
-            try {
-                history = recentTrades(window instanceof TimeWindow, size);
-                source.startPricesAt(lastPrices());
-            } catch (RuntimeException e) {
-                System.out.println("Storage error while loading the window: " + reason(e) + ". Starting empty.");
-                history = List.of();
-            }
+        // Each ticker's price continues from its last stored one, so the database's prices don't jump
+        // between runs. The window itself starts empty: LOCAL holds only this run's trades.
+        try {
+            source.startPricesAt(lastPrices());
+        } catch (RuntimeException e) {
+            System.out.println("Storage error while reading the last prices: " + reason(e) + ". Starting from random ones.");
         }
         synchronized (lock) {
             all = new StreamEngine(window);
-            for (DataPoint p : history) all.processUpdate(p);
             newWindow = factory;
             windowLabel = window instanceof TimeWindow ? "last " + size + "s" : "last " + Table.count(size, "trade");
-            setQuery(Filter.ACCEPT_ALL, List.of(), null, all.getWindow().contents());
+            setQuery(Filter.ACCEPT_ALL, List.of(), null, List.of());
             generated = 0;
             running = true;
         }
@@ -349,39 +350,11 @@ public class Shell {
         generator.setDaemon(true); // don't keep the JVM alive after EXIT
         generator.start();
 
-        System.out.println("Generating into a " + (window instanceof TimeWindow ? size + "s time" : size + "-trade count")
-                + " window, ~1 trade every " + intervalMs + " ms" + (numEvents == 0 ? "" : ", " + numEvents + " total")
-                + (history.isEmpty() ? "." : "; loaded " + Table.count(history.size(), "stored trade") + "."));
+        System.out.println("Generating into " + storeName + " with a " + (window instanceof TimeWindow ? size + "s time" : size + "-trade count")
+                + " window, ~1 trade every " + intervalMs + " ms" + (numEvents == 0 ? "" : ", " + numEvents + " total") + ".");
     }
 
-    private static boolean onOff(Map<String, String> params, String label, boolean ifMissing) {
-        String v = params.get(label);
-        if (v == null) return ifMissing;
-        switch (v.toLowerCase(Locale.ROOT)) {
-            case "on":  return true;
-            case "off": return false;
-            default: throw new IllegalArgumentException(label + " must be on or off, got '" + v + "'");
-        }
-    }
-
-    /**
-     * The stored trades a new window of this kind would hold if it had seen
-     * the whole log: the last {@code size} trades, or those within {@code size}
-     * seconds of the newest one. Oldest first.
-     */
-    private List<DataPoint> recentTrades(boolean timeWindow, long size) {
-        List<DataPoint> out = new ArrayList<>();
-        long total = store.nextSeq();
-        if (total == 0) return out;
-        long newest = store.lastTimestamp();
-        try (RecordCursor c = timeWindow ? store.scan(newest - size * 1000L, newest)
-                                         : store.scanFromSeq(Math.max(0, total - size))) {
-            while (c.hasNext()) out.add(c.next());
-        }
-        return out;
-    }
-
-    /** Each symbol's newest price among the last PRICE_LOOKBACK stored trades. */
+    /** Each ticker's newest price among the last PRICE_LOOKBACK stored trades. */
     private Map<String, Double> lastPrices() {
         Map<String, Double> out = new HashMap<>();
         try (RecordCursor c = store.scanFromSeq(Math.max(0, store.nextSeq() - PRICE_LOOKBACK))) {
@@ -408,10 +381,11 @@ public class Shell {
      * until GENERATION STOP, EXIT, numEvents or a storage error.
      */
     private void produce(FinancialDataGenerator source, long intervalMs, long numEvents) {
+        DiskStore out = store; // this run's database, fixed for the whole run
         for (long i = 0; numEvents == 0 || i < numEvents; i++) {
             DataPoint dp = source.next();
             try {
-                store.append(dp); // outside the lock: an fsync must not hold up the prompt
+                out.append(dp); // outside the lock: an fsync must not hold up the prompt
             } catch (IOException | RuntimeException e) {
                 synchronized (lock) { // the engines never see a trade the store refused
                     running = false;
@@ -443,9 +417,8 @@ public class Shell {
             if (watching) { // nothing will change any more, so hand the prompt back
                 query.setOnUpdate(null);
                 watching = false;
-                if (!changelog && snapshotDue) printSnapshot();
                 closeLiveTable();
-                System.out.print("\nGenerator finished (" + generated + " trades).\n\ntsdb> ");
+                System.out.print("\nGenerator finished (" + Table.count(generated, "trade") + ").\n\ntsdb> ");
                 System.out.flush();
             }
         }
@@ -457,7 +430,7 @@ public class Shell {
         }
         stopGenerator();
         syncStore();
-        System.out.println("Generator stopped (" + generated + " trades).");
+        System.out.println("Generator stopped (" + Table.count(generated, "trade") + ").");
     }
 
     /**
@@ -511,30 +484,61 @@ public class Shell {
         }
     }
 
-    // ---- Storage: STORAGE ----
+    // ---- Databases: SHOW DATABASES, DROP DATABASE ----
 
-    private void printStorage() {
-        StoreStats s;
+    /** One row per database: its trades, size on disk, newest trade, and whether the generator is writing to it. */
+    private void showDatabases() {
+        List<List<String>> rows = new ArrayList<>();
         try {
-            s = store.stats();
-        } catch (RuntimeException e) {
+            for (String name : dbs.names()) {
+                StoreStats st = dbs.open(name, false).stats();
+                String note = isRunning() && name.equals(storeName) ? "generating"
+                        : st.recoveredTornBytes() > 0 ? "recovered " + Table.count(st.recoveredTornBytes(), "torn byte") : "";
+                rows.add(List.of(name, String.valueOf(st.totalRecords()), size(st.bytesOnDisk()),
+                        st.totalRecords() == 0 ? "-" : DiskQuery.time(st.lastTimestamp()), note));
+            }
+        } catch (IOException | RuntimeException e) {
             System.out.println("Storage error: " + reason(e));
             return;
         }
-        System.out.println("Storage in " + s.dataDir().toAbsolutePath() + ":");
-        System.out.println("  records:   " + s.totalRecords()
-                + (s.totalRecords() == 0 ? "" : " (seq 0.." + (s.totalRecords() - 1) + ")"));
-        System.out.println("  segments:  " + s.segmentCount() + ", " + s.bytesOnDisk() + " byte(s) on disk");
-        System.out.println("  buffered:  " + s.bufferedRecords() + " record(s) not yet written to the OS");
-        System.out.println("  fsynced:   " + s.syncedRecords() + " record(s)");
-        System.out.println("  newest:    " + (s.totalRecords() == 0 ? "(empty)" : DiskQuery.time(s.lastTimestamp())));
-        if (s.recoveredTornBytes() > 0) {
-            System.out.println("  recovered: " + s.recoveredTornBytes() + " torn byte(s) moved aside at startup");
+        if (rows.isEmpty()) {
+            System.out.println("No databases yet. GENERATION START db=<name> ...; creates one.");
+            return;
         }
+        boolean notes = rows.stream().anyMatch(r -> !r.get(4).isEmpty());
+        if (!notes) rows.replaceAll(r -> r.subList(0, 4)); // no status column when it would be empty
+        List<String> headers = notes ? List.of("database", "trades", "size", "newest", "status")
+                                     : List.of("database", "trades", "size", "newest");
+        Table.fit(headers, new boolean[] {false, true, true, false, false}, rows).print(System.out, rows);
+    }
+
+    /** DROP DATABASE name: deletes its stored trades. Not while the generator is writing to it. */
+    private void dropDatabase(String name) {
+        String n = Databases.checkName(name);
+        if (isRunning() && n.equals(storeName)) {
+            throw new IllegalArgumentException("The generator is writing to " + n + ". GENERATION STOP; first");
+        }
+        long trades;
+        try {
+            trades = dbs.drop(n);
+        } catch (IOException e) {
+            System.out.println("Storage error: " + reason(e));
+            return;
+        }
+        if (n.equals(storeName)) store = null;
+        System.out.println("Dropped " + n + " (" + Table.count(trades, "trade") + ").");
+    }
+
+    /** "512 B", "32.0 KB", "1.5 MB". */
+    private static String size(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0);
+        return String.format("%.1f MB", bytes / (1024.0 * 1024));
     }
 
     /** fsync the store; a failure is reported in one line rather than thrown. */
     private void syncStore() {
+        if (store == null) return;
         try {
             store.sync();
         } catch (IOException | RuntimeException e) {
@@ -542,23 +546,12 @@ public class Shell {
         }
     }
 
-    /** On the way out: sync, then close. Always releases the data directory, and never throws. */
+    /** On the way out: sync and close every database. Always releases the directories, and never throws. */
     private void closeStore() {
         try {
-            store.sync();
+            dbs.close();
         } catch (IOException | RuntimeException e) {
-            System.out.println("Storage error: " + reason(e) + ". The last trades may not be on disk.");
-            try {
-                store.close(); // still releases the files and the directory lock
-            } catch (IOException | RuntimeException again) {
-                // the same failure; already reported
-            }
-            return;
-        }
-        try {
-            store.close();
-        } catch (IOException | RuntimeException e) {
-            System.out.println("Storage error while closing: " + reason(e));
+            System.out.println("Storage error while closing: " + reason(e) + ". The last trades may not be on disk.");
         }
     }
 
@@ -577,7 +570,7 @@ public class Shell {
 
     /**
      * SELECT starts a new query: FROM LOCAL over everything in the live
-     * window, FROM DISK over the stored log. ALSO adds to the last
+     * window, FROM <database> over that database. ALSO adds to the last
      * one (its filter AND the new condition, its aggregates plus the new
      * ones): a live query over the trades it holds, a disk query by scanning
      * again. Everything is parsed before anything changes, so a typo has no
@@ -585,7 +578,7 @@ public class Shell {
      */
     private void query(String rest, boolean also) {
         QueryParser.Clauses c = QueryParser.parseClauses(rest, also);
-        if (also ? lastWasDisk : c.source == QueryParser.Source.DISK) {
+        if (also ? lastWasDisk : c.source == QueryParser.Source.DATABASE) {
             DiskQuery q = also ? diskQuery.also(c) : DiskQuery.of(c);
             if (also) System.out.println("Now: " + q.describe());
             if (runDisk(q)) {
@@ -595,7 +588,7 @@ public class Shell {
             return;
         }
         if (c.limit != null) {
-            throw new IllegalArgumentException("LIMIT applies to FROM DISK queries; the live window's size is its limit");
+            throw new IllegalArgumentException("LIMIT applies to database queries; the live window's size is its limit");
         }
         requireData();
         synchronized (lock) {
@@ -620,17 +613,17 @@ public class Shell {
     }
 
     /**
-     * Runs a FROM DISK query and prints its result. Not under lock: the scan
+     * Runs a database query and prints its result. Not under lock: the scan
      * reads a snapshot of the store, so the generator keeps appending while it
      * runs. Returns false (after printing the error) if the store failed.
      */
     private boolean runDisk(DiskQuery q) {
         DiskQuery.Result r;
         try {
-            r = q.run(store);
+            r = q.run(dbs.open(q.database(), false));
         } catch (IllegalArgumentException e) {
             throw e;
-        } catch (RuntimeException e) {
+        } catch (IOException | RuntimeException e) {
             System.out.println("Storage error: " + reason(e));
             return false;
         }
@@ -665,7 +658,7 @@ public class Shell {
      * The live views, until Enter or the next statement. Caller holds lock.
      * <ul>
      *   <li>VIEW: the query's full current result as a table, reprinted
-     *       whenever it changes, at most once a second.</li>
+     *       every time it changes.</li>
      *   <li>CHANGELOG: one table that gains a row per change: each new trade,
      *       or each aggregate (or group) whose value changed.</li>
      * </ul>
@@ -693,7 +686,7 @@ public class Shell {
     private void startWatching() {
         query.setOnUpdate(w -> {
             if (changelog) printResult(true);
-            else snapshotSoon();
+            else printSnapshot();
         });
         watching = true;
     }
@@ -708,12 +701,6 @@ public class Shell {
         }
     }
 
-    /** VIEW: prints a snapshot if the last one is at least a second old; otherwise remembers that one is due. Caller holds lock. */
-    private void snapshotSoon() {
-        if (System.nanoTime() - lastSnapshotNanos >= 1_000_000_000L) printSnapshot();
-        else snapshotDue = true;
-    }
-
     /**
      * VIEW: the live query's whole result as one table, under the time of
      * the newest trade: the window's trades (SELECT *), one row of
@@ -721,8 +708,6 @@ public class Shell {
      * the last one. Caller holds lock.
      */
     private void printSnapshot() {
-        snapshotDue = false;
-        lastSnapshotNanos = System.nanoTime();
         List<DataPoint> contents = query.getWindow().contents();
         List<Aggregator> aggs = query.getAggregators();
         List<String> headers = new ArrayList<>();
@@ -921,7 +906,7 @@ public class Shell {
     private void requireData() {
         if (all == null) {
             throw new IllegalArgumentException("Nothing is in LOCAL until GENERATION START, e.g."
-                    + " GENERATION START window=count size=20; Stored trades work now: SELECT COUNT(*) FROM DISK;");
+                    + " GENERATION START db=main window=count size=20; Stored trades work now, e.g. SELECT COUNT(*) FROM main;");
         }
     }
 
@@ -933,30 +918,31 @@ public class Shell {
 
     private static void printHelp() {
         System.out.println("Statements end with ; and can span several lines. Keywords are case-insensitive.");
-        System.out.println("  GENERATION START window=<count|time> size=<n> [interval=<ms>] [events=<n>] [preload=on|off];");
+        System.out.println("  GENERATION START db=<name> window=<count|time> size=<n> [interval=<ms>] [events=<n>];");
         System.out.println("      Start generating trades. count keeps the last <size> trades, time the last <size> seconds.");
         System.out.println("      interval: ms between trades (default 400). events: how many (default: until GENERATION STOP).");
-        System.out.println("      preload: start the window with the newest stored trades (default on).");
-        System.out.println("  SELECT * | <aggregates> FROM LOCAL | FROM DISK [<range>]");
+        System.out.println("      db: the database the trades are stored in (created if new).");
+        System.out.println("  SELECT * | <aggregates> FROM LOCAL | FROM <database> [<range>]");
         System.out.println("         [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];");
-        System.out.println("      LOCAL is the live window (VIEW; watches it). DISK scans the stored trades once.");
+        System.out.println("      LOCAL is the live window (VIEW; watches it). A database is scanned once.");
         System.out.println("      aggregates: AVG(f), SUM(f), MIN(f), MAX(f), OPEN(f), CLOSE(f) with f = price or qty;");
         System.out.println("                  COUNT(*). OPEN/CLOSE are the first/last trade's value.");
         System.out.println("      condition:  <field> <op> <value>, joined with AND / OR. fields: ticker, side, price, qty;");
         System.out.println("                  ops: = != > < >= <=");
-        System.out.println("      range:      LAST 10m | SINCE 12:00 | BETWEEN '2026-11-20 12:00' AND 12:30   (DISK only)");
+        System.out.println("      range:      LAST 10m | BETWEEN '2026-11-20 12:00' AND now   (databases only)");
         System.out.println("      group:      ticker, side and/or BUCKET(<duration>), separated by commas");
-        System.out.println("      LIMIT:      rows printed (DISK only, default 100)");
+        System.out.println("      LIMIT:      rows printed (databases only, default 100)");
         System.out.println("      e.g. SELECT AVG(price), COUNT(*) FROM LOCAL WHERE ticker = AAPL GROUP BY side;");
-        System.out.println("           SELECT OPEN(price), MAX(price), MIN(price), CLOSE(price) FROM DISK LAST 1h");
+        System.out.println("           SELECT OPEN(price), MAX(price), MIN(price), CLOSE(price) FROM main LAST 1h");
         System.out.println("             WHERE ticker = NVDA GROUP BY BUCKET(1m);");
         System.out.println("  ALSO [SELECT <aggregates>] [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];");
         System.out.println("      Add to the last query: WHERE narrows it, SELECT adds aggregates, GROUP BY / LIMIT replace.");
-        System.out.println("  VIEW;            Watch the live query's full current result (refreshed up to once a second).");
+        System.out.println("  VIEW;            Watch the live query's full current result, reprinted every time it changes.");
         System.out.println("  CHANGELOG;       Watch it as a log instead: one row per new trade or changed value.");
         System.out.println("                   Enter stops either.");
         System.out.println("  GENERATION STOP; Stop the generator.");
-        System.out.println("  STORAGE;         Show what is stored on disk (--data-dir, default data).");
+        System.out.println("  SHOW DATABASES;  List the databases (under --data-dir, default data).");
+        System.out.println("  DROP DATABASE <name>;  Delete a database and its stored trades.");
         System.out.println("  HELP;  EXIT");
         System.out.println("Tickers: " + String.join(", ", FinancialDataGenerator.SYMBOLS));
     }

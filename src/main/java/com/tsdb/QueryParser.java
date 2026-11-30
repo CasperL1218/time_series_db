@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
  *   aggregates := aggregate ( , aggregate )*
  *   aggregate  := ( AVG | SUM | MIN | MAX | OPEN | CLOSE ) ( price | qty )  |  COUNT(*)
  *   source     := LOCAL                                 -- the live window, in memory
- *               | DISK [ LAST duration | SINCE time | BETWEEN time AND time ]
+ *               | database [ LAST duration | BETWEEN time AND time ]   -- a stored database
  *   group      := part ( , part )*      part := ticker | side | BUCKET(duration)
  * </pre>
  * Clauses go in that order. Durations and times are {@link TimeLiterals}.
@@ -46,7 +46,7 @@ public final class QueryParser {
     private static final Pattern AGGREGATE = Pattern.compile("^\\s*([A-Za-z]+)\\s*\\(\\s*([A-Za-z]*|\\*)\\s*\\)\\s*$");
     private static final Pattern BUCKET = Pattern.compile("^BUCKET\\s*\\(\\s*([^)]*?)\\s*\\)$", Pattern.CASE_INSENSITIVE);
     private static final String AGGREGATE_FORMS = "e.g. AVG(price), MAX(qty), COUNT(*)";
-    private static final String FROM_HINT = "FROM LOCAL (the live window) or FROM DISK (the stored trades)";
+    private static final String FROM_HINT = "FROM LOCAL (the live window) or FROM <database> (stored trades, e.g. FROM main)";
 
     private QueryParser() {}
 
@@ -54,12 +54,12 @@ public final class QueryParser {
     public enum Source {
         /** The live sliding window, in memory; the query is standing and VIEW watches it. */
         LOCAL,
-        /** The stored log; the query runs once over a scan of it. */
-        DISK
+        /** A stored database; the query runs once over a scan of its log. */
+        DATABASE
     }
 
     /**
-     * A time range over the stored log: LAST d, SINCE t or BETWEEN t1 AND t2.
+     * A time range over the stored log: LAST d or BETWEEN t1 AND t2.
      * LAST is relative to the newest stored trade, the way a time window is
      * relative to its newest point, so it is resolved when the query runs.
      */
@@ -100,7 +100,8 @@ public final class QueryParser {
     /** The clauses of a SELECT or ALSO statement; null where a clause was left out. */
     public static final class Clauses {
         public Source source;                     // SELECT only (required there); null for ALSO
-        public TimeRange range;                   // only with FROM DISK; null = the whole log
+        public String database;                   // with Source.DATABASE: its name, lower case
+        public TimeRange range;                   // only with a database; null = the whole log
         public List<Supplier<Aggregator>> select; // an empty list for SELECT *
         public Filter where;
         public GroupKey groupBy;
@@ -122,7 +123,7 @@ public final class QueryParser {
             rest = rest.substring(0, lim.start());
         }
         if (LIMIT.matcher(rest).find()) {
-            throw new IllegalArgumentException("LIMIT goes last, followed by a number, e.g. SELECT * FROM DISK LIMIT 20;");
+            throw new IllegalArgumentException("LIMIT goes last, followed by a number, e.g. SELECT * FROM main LIMIT 20;");
         }
 
         Matcher gb = GROUP_BY.matcher(rest);
@@ -142,7 +143,7 @@ public final class QueryParser {
                         + " e.g. SELECT AVG(price) FROM LOCAL WHERE side = BUY;");
             }
             if (FROM.matcher(condition).find()) {
-                throw new IllegalArgumentException("FROM goes before WHERE, e.g. SELECT COUNT(*) FROM DISK WHERE ticker = AAPL;");
+                throw new IllegalArgumentException("FROM goes before WHERE, e.g. SELECT COUNT(*) FROM main WHERE ticker = AAPL;");
             }
             if (WHERE.matcher(condition).find()) {
                 throw new IllegalArgumentException("WHERE appears twice; join conditions with AND / OR");
@@ -193,7 +194,7 @@ public final class QueryParser {
         return n;
     }
 
-    /** "DISK LAST 10m", "LOCAL", ... -> c.source and c.range. */
+    /** "main LAST 10m", "LOCAL", ... -> c.source, c.database and c.range. */
     private static void parseSource(String text, Clauses c) {
         String t = text.trim();
         String[] words = t.split("\\s+", 2);
@@ -201,33 +202,28 @@ public final class QueryParser {
         switch (words[0].toUpperCase(Locale.ROOT)) {
             case "LOCAL":
                 if (!range.isEmpty()) {
-                    throw new IllegalArgumentException("A time range needs FROM DISK; the live window's range is its size."
-                            + " e.g. SELECT COUNT(*) FROM DISK " + range + ";");
+                    throw new IllegalArgumentException("A time range needs a database; the live window's range is its size."
+                            + " e.g. SELECT COUNT(*) FROM main " + range + ";");
                 }
                 c.source = Source.LOCAL;
                 return;
-            case "DISK":
-                c.source = Source.DISK;
-                c.range = range.isEmpty() ? null : parseRange(range);
-                return;
             default:
-                throw new IllegalArgumentException("FROM is followed by LOCAL (the live window) or DISK (the stored trades),"
-                        + " got '" + (t.isEmpty() ? "nothing" : words[0]) + "'");
+                if (t.isEmpty()) throw new IllegalArgumentException("FROM is followed by " + FROM_HINT.substring(5));
+                c.source = Source.DATABASE;
+                c.database = Databases.checkName(words[0]);
+                c.range = range.isEmpty() ? null : parseRange(range);
         }
     }
 
-    /** "LAST 10m", "SINCE 12:00", "BETWEEN '2026-11-20 12:00' AND 12:05". */
+    /** "LAST 10m", "BETWEEN '2026-11-20 12:00' AND 12:05". */
     static TimeRange parseRange(String text) {
         String[] words = text.split("\\s+", 2);
         String arg = words.length > 1 ? words[1].trim() : "";
-        String range = "LAST 10m, SINCE 12:00 or BETWEEN '2026-11-20 12:00' AND '2026-11-20 13:00'";
+        String range = "LAST 10m or BETWEEN '2026-11-20 12:00' AND now";
         switch (words[0].toUpperCase(Locale.ROOT)) {
             case "LAST":
                 if (arg.isEmpty()) throw new IllegalArgumentException("LAST needs a duration, e.g. LAST 10m");
                 return TimeRange.last(TimeLiterals.parseDuration(arg));
-            case "SINCE":
-                if (arg.isEmpty()) throw new IllegalArgumentException("SINCE needs a time, e.g. SINCE 12:00");
-                return TimeRange.between(TimeLiterals.parseTime(arg), Long.MAX_VALUE, "SINCE " + arg);
             case "BETWEEN": {
                 String[] ends = AND.split(arg, -1);
                 if (ends.length != 2 || ends[0].isBlank() || ends[1].isBlank()) {
