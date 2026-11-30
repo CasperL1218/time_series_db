@@ -68,7 +68,8 @@ database is its own log in a subdirectory of the data directory
 (`data/main/`, `data/test/`, ...). `GENERATION START db=<name> ...`
 says which one a run writes to (it's required), and creates it if needed.
 A new run continues each ticker's price from its last stored one, so prices
-don't jump between runs.
+don't jump between runs. Trades stored directly in the data directory by an
+older version (before named databases) are moved into `main` on first start.
 
 ### Engine (`com.tsdb`)
 
@@ -293,6 +294,7 @@ out/                              compiled classes (git-ignored)
 
 Design choices that differ from the original proposal: there is one log for
 all tickers rather than one file per series, segments are split by record
-count rather than by time, and there are no updates or deletes. Because the
+count rather than by time, and stored trades are never updated or deleted
+one by one (`DROP DATABASE` removes a whole database). Because the
 whole log is in time order, time ranges are still found by binary search, and
 a per-ticker query filters within the range.
