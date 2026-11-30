@@ -38,10 +38,10 @@ import java.util.zip.CRC32C;
  * append and force under its lock. Readers must stay below a record count
  * they got from that lock, since bytes below it never change.
  */
-final class Segment {
+public final class Segment {
 
-    static final int HEADER_SIZE = 32;
-    static final short VERSION = 1;
+    public static final int HEADER_SIZE = 32;
+    public static final short VERSION = 1;
     private static final int RECORD = RecordCodec.RECORD_SIZE;
     private static final byte[] MAGIC = {'T', 'S', 'D', 'B'};
     private static final Pattern NAME = Pattern.compile("seg-(\\d{20})\\.tsd");
@@ -65,12 +65,12 @@ final class Segment {
     }
 
     /** "seg-00000000000000001000.tsd" for baseSeq 1000. */
-    static String fileName(long baseSeq) {
+    public static String fileName(long baseSeq) {
         return String.format("seg-%020d.tsd", baseSeq);
     }
 
     /** The baseSeq in a segment file name, or -1 if the name isn't one. */
-    static long baseSeqOf(String fileName) {
+    public static long baseSeqOf(String fileName) {
         Matcher m = NAME.matcher(fileName);
         if (!m.matches()) return -1;
         try {
@@ -81,7 +81,7 @@ final class Segment {
     }
 
     /** Creates {@code dir/seg-<baseSeq>.tsd} holding just the header. Fails if the file exists. */
-    static Segment create(Path dir, long baseSeq, int capacity) throws IOException {
+    public static Segment create(Path dir, long baseSeq, int capacity) throws IOException {
         if (baseSeq < 0) throw new IllegalArgumentException("baseSeq must be >= 0, got " + baseSeq);
         if (capacity <= 0) throw new IllegalArgumentException("capacity must be positive, got " + capacity);
         Path path = dir.resolve(fileName(baseSeq));
@@ -98,7 +98,7 @@ final class Segment {
     }
 
     /** Opens an existing segment with no timestamp floor; see {@link #open(Path, long, boolean, long)}. */
-    static Segment open(Path path, long expectedBaseSeq, boolean isLast) throws IOException {
+    public static Segment open(Path path, long expectedBaseSeq, boolean isLast) throws IOException {
         return open(path, expectedBaseSeq, isLast, Long.MIN_VALUE);
     }
 
@@ -117,7 +117,7 @@ final class Segment {
      *
      * @throws CorruptStoreException for anything recovery won't repair
      */
-    static Segment open(Path path, long expectedBaseSeq, boolean isLast, long floorTs) throws IOException {
+    public static Segment open(Path path, long expectedBaseSeq, boolean isLast, long floorTs) throws IOException {
         String name = path.getFileName().toString();
         long nameBase = baseSeqOf(name);
         if (nameBase < 0) throw new CorruptStoreException(name + ": not a segment file name");
@@ -257,7 +257,7 @@ final class Segment {
     }
 
     /** {@code <name>.torn-<epochMillis>} that doesn't exist yet (bumping the millis on a clash). */
-    static Path newTornPath(Path file) throws IOException {
+    public static Path newTornPath(Path file) throws IOException {
         long millis = System.currentTimeMillis();
         while (true) {
             Path p = file.resolveSibling(file.getFileName() + ".torn-" + millis);
@@ -267,7 +267,7 @@ final class Segment {
     }
 
     /** Moves a whole file aside as {@code <name>.torn-<epochMillis>}; returns where it went. */
-    static Path moveAside(Path file) throws IOException {
+    public static Path moveAside(Path file) throws IOException {
         while (true) {
             Path torn = newTornPath(file);
             try {
@@ -280,25 +280,25 @@ final class Segment {
         }
     }
 
-    long baseSeq() { return baseSeq; }
-    int capacity() { return capacity; }
-    Path path() { return path; }
-    long recordCount() { return count; }
-    boolean isFull() { return count == capacity; }
+    public long baseSeq() { return baseSeq; }
+    public int capacity() { return capacity; }
+    public Path path() { return path; }
+    public long recordCount() { return count; }
+    public boolean isFull() { return count == capacity; }
     /** Timestamp of record 0; only meaningful when recordCount() > 0. */
-    long firstTimestamp() { return firstTs; }
+    public long firstTimestamp() { return firstTs; }
     /** Timestamp of the last record written; only meaningful when recordCount() > 0. */
-    long lastTimestamp() { return lastTs; }
+    public long lastTimestamp() { return lastTs; }
     /** Bytes open() dropped from the end of this (last) segment, 0 if none. */
-    long recoveredTornBytes() { return recoveredTornBytes; }
+    public long recoveredTornBytes() { return recoveredTornBytes; }
     /** Where open() put the dropped bytes, or null. */
-    Path tornFile() { return tornFile; }
+    public Path tornFile() { return tornFile; }
 
     /**
      * Writes {@code records} encoded records from {@code src} (position to
      * limit) after the existing ones. Caller holds DiskStore's lock.
      */
-    void append(ByteBuffer src, int records) throws IOException {
+    public void append(ByteBuffer src, int records) throws IOException {
         if (src.remaining() != records * RECORD) {
             throw new IllegalArgumentException(src.remaining() + " bytes is not " + records + " record(s)");
         }
@@ -317,7 +317,7 @@ final class Segment {
     }
 
     /** Reads {@code dst.remaining()} bytes starting at record {@code idx}, filling dst. */
-    void read(long idx, ByteBuffer dst) throws IOException {
+    public void read(long idx, ByteBuffer dst) throws IOException {
         if (idx < 0 || idx * RECORD + dst.remaining() > (long) capacity * RECORD) {
             throw new IndexOutOfBoundsException("record " + idx + " (+" + dst.remaining() + " bytes) is outside segment "
                     + baseSeq + " of capacity " + capacity);
@@ -330,7 +330,7 @@ final class Segment {
      * limit if there is none. Binary search on the raw timestamps (no CRC
      * check); limit must not exceed a record count the caller already saw.
      */
-    long lowerBound(long ts, long limit) throws IOException {
+    public long lowerBound(long ts, long limit) throws IOException {
         ByteBuffer b = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
         long lo = 0, hi = limit;
         while (lo < hi) {
@@ -344,11 +344,11 @@ final class Segment {
     }
 
     /** fsync the record bytes (force(false): the file length is implied by the data written). */
-    void force() throws IOException {
+    public void force() throws IOException {
         channel.force(false);
     }
 
-    void close() throws IOException {
+    public void close() throws IOException {
         channel.close();
     }
 
@@ -360,7 +360,7 @@ final class Segment {
      * Windows can't open a directory as a FileChannel, so any IOException is
      * ignored: there, NTFS journals the entry itself.
      */
-    static void syncDirectory(Path dir) {
+    public static void syncDirectory(Path dir) {
         try (FileChannel d = FileChannel.open(dir, StandardOpenOption.READ)) {
             d.force(true);
         } catch (IOException ignored) {
@@ -368,7 +368,7 @@ final class Segment {
         }
     }
 
-    static ByteBuffer header(long baseSeq, int capacity) {
+    public static ByteBuffer header(long baseSeq, int capacity) {
         ByteBuffer h = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
         h.put(MAGIC).putShort(VERSION).putShort((short) RECORD).putLong(baseSeq).putInt(capacity);
         // bytes 20..27 stay zero (reserved)

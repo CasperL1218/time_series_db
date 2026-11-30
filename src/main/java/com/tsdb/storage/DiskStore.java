@@ -1,6 +1,6 @@
 package com.tsdb.storage;
 
-import com.tsdb.DataPoint;
+import com.tsdb.data.DataPoint;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -308,11 +308,12 @@ public final class DiskStore implements AutoCloseable {
     }
 
     /**
-     * For tests: closes everything WITHOUT writing the buffer, as if the
+     * For tests only: closes everything WITHOUT writing the buffer, as if the
      * process died. What was already written to the OS stays; the buffered
-     * records are lost.
+     * records are lost. Public only so the tests can reach it from their
+     * package; the shell never calls it.
      */
-    void closeWithoutFlush() throws IOException {
+    public void closeWithoutFlush() throws IOException {
         synchronized (lock) {
             if (closed) return;
             closed = true;

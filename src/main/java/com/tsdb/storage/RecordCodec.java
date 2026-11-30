@@ -1,6 +1,6 @@
 package com.tsdb.storage;
 
-import com.tsdb.DataPoint;
+import com.tsdb.data.DataPoint;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;

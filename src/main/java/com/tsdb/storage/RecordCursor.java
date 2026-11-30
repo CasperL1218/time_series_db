@@ -1,6 +1,6 @@
 package com.tsdb.storage;
 
-import com.tsdb.DataPoint;
+import com.tsdb.data.DataPoint;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
