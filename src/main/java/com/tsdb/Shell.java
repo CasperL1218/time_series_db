@@ -5,16 +5,19 @@ import com.tsdb.storage.RecordCursor;
 import com.tsdb.storage.StoreStats;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.PrintStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
-import java.util.StringJoiner;
+import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -24,7 +27,8 @@ import java.util.function.Supplier;
  * running in the background.
  *
  * Every statement ends with a semicolon and may span several lines; the
- * prompt changes to "->" while a statement is unfinished. Every query says
+ * prompt changes to "->" while a statement is unfinished. Results print as
+ * ASCII tables (see {@link Table}). Every query says
  * where it reads from:
  * <ul>
  *   <li>FROM LOCAL: a standing query over the live window, in memory. It
@@ -35,12 +39,12 @@ import java.util.function.Supplier;
  *       the stored log (see {@link DiskQuery}), printed once.</li>
  * </ul>
  * The live path never reads the disk, so the store's speed never slows it;
- * the disk is only read by FROM DISK, STORAGE and, once, by GENERATE DATA
+ * the disk is only read by FROM DISK, STORAGE and, once, by GENERATION START
  * when it fills the new window from the log.
  *
  * Statements (keywords are case-insensitive; the clause grammar is in {@link QueryParser}):
  * <pre>
- *   GENERATE DATA window=&lt;count|time&gt; size=&lt;n&gt; [interval=&lt;ms&gt;] [events=&lt;n&gt;] [preload=on|off];
+ *   GENERATION START window=&lt;count|time&gt; size=&lt;n&gt; [interval=&lt;ms&gt;] [events=&lt;n&gt;] [preload=on|off];
  *                         start generating trades in the background (labels in any order)
  *   SELECT * | aggregates FROM LOCAL | FROM DISK [range] [WHERE condition]
  *          [GROUP BY ticker|side|BUCKET(d), ...] [LIMIT n];
@@ -49,9 +53,10 @@ import java.util.function.Supplier;
  *   ALSO [SELECT aggregates] [WHERE condition] [GROUP BY ...] [LIMIT n];
  *                         add to the last query (local or disk): its filter AND condition,
  *                         plus the new aggregates; GROUP BY and LIMIT replace
- *   VIEW;                 watch the live (FROM LOCAL) query
+ *   VIEW;                 watch the live (FROM LOCAL) query's full current result
+ *   CHANGELOG;            watch it as a log of changes instead
  *   (Enter)               stop watching; the generator keeps running
- *   STOP DATA;            stop the generator; the window can still be queried
+ *   GENERATION STOP;      stop the generator; the window can still be queried
  *   STORAGE;              the disk store's record and segment counts
  *   HELP;  EXIT
  * </pre>
@@ -80,24 +85,31 @@ public class Shell {
 
     private static final Set<String> GENERATE_LABELS = Set.of("window", "size", "interval", "events", "preload");
     private static final String GENERATE_USAGE =
-            "Usage: GENERATE DATA window=<count|time> size=<n> [interval=<ms>] [events=<n>] [preload=on|off];";
+            "Usage: GENERATION START window=<count|time> size=<n> [interval=<ms>] [events=<n>] [preload=on|off];";
     private static final int PRICE_LOOKBACK = 10_000; // stored trades read to find each symbol's last price
 
     private final DiskStore store;            // every trade, appended before the engines see it; thread-safe itself
     private final Object pause = new Object(); // the generator waits on it between trades; stopGenerator notifies it
-    private volatile boolean stopRequested;    // STOP DATA / EXIT: the generator ends after its current trade
+    private volatile boolean stopRequested;    // GENERATION STOP / EXIT: the generator ends after its current trade
 
     // The lock guards every field below except generator: the generator thread feeds trades and
     // prints live updates, the prompt thread swaps queries. Holding it while printing keeps a
     // statement's output in one piece.
     private final Object lock = new Object();
-    private StreamEngine all;                 // every trade, no filter; null until GENERATE DATA
+    private StreamEngine all;                 // every trade, no filter; null until GENERATION START
     private StreamEngine query;               // the same trades through the current query's filter and aggregators
     private List<Supplier<Aggregator>> queryAggs = List.of(); // the query's aggregates, before GROUP BY
     private GroupKey queryGroupBy;            // the query's GROUP BY; null if none
     private Supplier<Window> newWindow;       // empty window of the same type and size, for rebuilding the query
     private boolean watching;                 // the query's result is printed after every change
+    private Table liveTable;                  // the live view's table while it is open, for its rows and bottom border
     private String lastValues;                // the aggregate values printed last, so unchanged ones aren't repeated
+    private Map<String, String> lastGroups = new HashMap<>(); // with GROUP BY: each group's values printed last
+    private boolean changelog;                // the live view is CHANGELOG (a row per change), not VIEW (snapshots)
+    private String lastSnapshot;              // VIEW: the table printed last, so an unchanged state isn't reprinted
+    private long lastSnapshotNanos;           // VIEW: when it was printed, for printing at most once a second
+    private boolean snapshotDue;              // VIEW: something changed since then that isn't printed yet
+    private String windowLabel = "";          // e.g. "last 10 trades", for the live views' headers
     private boolean running;                  // the generator is still producing; unlike generator.isAlive(),
                                               // it turns false inside the lock, before the thread winds down
     private long generated;
@@ -128,8 +140,8 @@ public class Shell {
             return;
         }
         StoreStats s = store.stats();
-        System.out.println("Storage: " + dataDir + " (" + s.totalRecords() + " record(s) in " + s.segmentCount()
-                + " segment(s)" + (s.recoveredTornBytes() > 0 ? "; recovered " + s.recoveredTornBytes() + " torn byte(s)" : "")
+        System.out.println("Storage: " + dataDir + " (" + Table.count(s.totalRecords(), "trade") + " stored"
+                + (s.recoveredTornBytes() > 0 ? "; recovered " + Table.count(s.recoveredTornBytes(), "torn byte") : "")
                 + ")");
         Shell shell = new Shell(store);
         try {
@@ -143,7 +155,7 @@ public class Shell {
     /** Reads lines until a ; ends a statement, then runs it. A line may also hold several statements. */
     private void run() throws IOException {
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in));
-        System.out.println("End statements with ;  Try GENERATE DATA window=count size=20;  HELP; for more, EXIT quits.\n");
+        System.out.println("End statements with ;  Try GENERATION START window=count size=20;  HELP; for more, EXIT quits.\n");
         StringBuilder pending = new StringBuilder(); // the unfinished statement typed so far
         boolean watchedBefore = false;               // a live view was running when the pending statement began
         while (true) {
@@ -207,9 +219,16 @@ public class Shell {
         String[] words = statement.split("\\s+");
         String rest = statement.substring(words[0].length());
         switch (words[0].toUpperCase(Locale.ROOT)) {
-            case "GENERATE":
-                generate(statement);
-                return;
+            case "GENERATION":
+                if (words.length >= 2 && words[1].equalsIgnoreCase("START")) {
+                    generate(statement);
+                    return;
+                }
+                if (words.length == 2 && words[1].equalsIgnoreCase("STOP")) {
+                    stopData();
+                    return;
+                }
+                throw new IllegalArgumentException("GENERATION is followed by START or STOP. " + GENERATE_USAGE);
             case "SELECT":
                 query(rest, false);
                 return;
@@ -217,17 +236,12 @@ public class Shell {
                 query(rest, true);
                 return;
             case "VIEW":
+            case "CHANGELOG":
                 noArguments(words);
                 requireData();
                 synchronized (lock) {
-                    watch();
+                    watch(words[0].equalsIgnoreCase("CHANGELOG"));
                 }
-                return;
-            case "STOP":
-                if (words.length != 2 || !words[1].equalsIgnoreCase("DATA")) {
-                    throw new IllegalArgumentException("STOP DATA; stops the generator; press Enter to stop watching");
-                }
-                stopData();
                 return;
             case "STORAGE":
                 noArguments(words);
@@ -239,6 +253,10 @@ public class Shell {
                 return;
             case "WINDOW":
                 throw new IllegalArgumentException("WINDOW; is now VIEW;");
+            case "GENERATE":
+                throw new IllegalArgumentException("GENERATE DATA is now GENERATION START, e.g. GENERATION START window=count size=20;");
+            case "STOP":
+                throw new IllegalArgumentException("STOP DATA is now GENERATION STOP; (Enter stops watching)");
             case "FILTER":
                 throw new IllegalArgumentException("FILTER is now WHERE, e.g. SELECT * FROM LOCAL WHERE ticker = AAPL;");
             case "AGGREGATE":
@@ -255,12 +273,12 @@ public class Shell {
         }
     }
 
-    // ---- GENERATE DATA / STOP DATA ----
+    // ---- GENERATION START / GENERATION STOP ----
 
-    /** "GENERATE DATA window=count size=20 interval=400 events=100": labels in any order, spaces around = allowed. */
+    /** "GENERATION START window=count size=20 interval=400 events=100": labels in any order, spaces around = allowed. */
     private void generate(String line) {
         String[] words = line.replaceAll("\\s*=\\s*", "=").split("\\s+");
-        if (words.length < 2 || !words[1].equalsIgnoreCase("DATA")) throw new IllegalArgumentException(GENERATE_USAGE);
+        if (words.length < 2 || !words[1].equalsIgnoreCase("START")) throw new IllegalArgumentException(GENERATE_USAGE);
         Map<String, String> params = new HashMap<>();
         for (int i = 2; i < words.length; i++) {
             String[] kv = words[i].split("=", 2);
@@ -274,14 +292,14 @@ public class Shell {
             if (params.put(label, kv[1]) != null) throw new IllegalArgumentException(label + " is given twice");
         }
         if (!params.containsKey("window") || !params.containsKey("size")) {
-            throw new IllegalArgumentException("GENERATE DATA needs window and size. " + GENERATE_USAGE);
+            throw new IllegalArgumentException("GENERATION START needs window and size. " + GENERATE_USAGE);
         }
         if (isRunning()) {
-            throw new IllegalArgumentException("Already generating. STOP DATA; first to start over");
+            throw new IllegalArgumentException("Already generating. GENERATION STOP; first to start over");
         }
         long size = wholeNumber(params, "size", 0);
         long intervalMs = wholeNumber(params, "interval", 400);
-        long numEvents = wholeNumber(params, "events", 0); // 0 = until STOP DATA
+        long numEvents = wholeNumber(params, "events", 0); // 0 = until GENERATION STOP
         if (size <= 0 || size > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("size must be a positive whole number, got " + size);
         }
@@ -320,6 +338,7 @@ public class Shell {
             all = new StreamEngine(window);
             for (DataPoint p : history) all.processUpdate(p);
             newWindow = factory;
+            windowLabel = window instanceof TimeWindow ? "last " + size + "s" : "last " + Table.count(size, "trade");
             setQuery(Filter.ACCEPT_ALL, List.of(), null, all.getWindow().contents());
             generated = 0;
             running = true;
@@ -332,7 +351,7 @@ public class Shell {
 
         System.out.println("Generating into a " + (window instanceof TimeWindow ? size + "s time" : size + "-trade count")
                 + " window, ~1 trade every " + intervalMs + " ms" + (numEvents == 0 ? "" : ", " + numEvents + " total")
-                + (history.isEmpty() ? "." : "; loaded " + history.size() + " stored trade(s)."));
+                + (history.isEmpty() ? "." : "; loaded " + Table.count(history.size(), "stored trade") + "."));
     }
 
     private static boolean onOff(Map<String, String> params, String label, boolean ifMissing) {
@@ -386,7 +405,7 @@ public class Shell {
 
     /**
      * Generator thread: stores each trade, then feeds it to both engines,
-     * until STOP DATA, EXIT, numEvents or a storage error.
+     * until GENERATION STOP, EXIT, numEvents or a storage error.
      */
     private void produce(FinancialDataGenerator source, long intervalMs, long numEvents) {
         for (long i = 0; numEvents == 0 || i < numEvents; i++) {
@@ -399,6 +418,7 @@ public class Shell {
                     if (watching) {
                         query.setOnUpdate(null);
                         watching = false;
+                        closeLiveTable();
                     }
                     System.out.print("\nStorage error: " + reason(e) + ". Generator stopped.\n\ntsdb> ");
                     System.out.flush();
@@ -414,7 +434,7 @@ public class Shell {
                 synchronized (lock) {
                     running = false;
                 }
-                return; // STOP DATA or EXIT
+                return; // GENERATION STOP or EXIT
             }
         }
         syncStore(); // the run is over, so nothing else would trigger the next fsync
@@ -423,6 +443,8 @@ public class Shell {
             if (watching) { // nothing will change any more, so hand the prompt back
                 query.setOnUpdate(null);
                 watching = false;
+                if (!changelog && snapshotDue) printSnapshot();
+                closeLiveTable();
                 System.out.print("\nGenerator finished (" + generated + " trades).\n\ntsdb> ");
                 System.out.flush();
             }
@@ -586,12 +608,12 @@ public class Shell {
                 List<DataPoint> current = query.getWindow().contents();
                 setQuery(filter, aggs, by, current);
                 System.out.println("Now: " + describeQuery());
-                System.out.println(query.getWindow().size() + " of " + current.size() + " trade(s) match. VIEW; to watch.");
+                System.out.println(query.getWindow().size() + " of " + Table.count(current.size(), "trade") + " match. VIEW; to watch.");
             } else {
                 requireAggregatesFor(c.groupBy, c.select);
                 List<DataPoint> window = all.getWindow().contents();
                 setQuery(c.where == null ? Filter.ACCEPT_ALL : c.where, c.select, c.groupBy, window);
-                System.out.println(query.getWindow().size() + " of " + window.size() + " trade(s) match. VIEW; to watch.");
+                System.out.println(query.getWindow().size() + " of " + Table.count(window.size(), "trade") + " match. VIEW; to watch.");
             }
         }
         lastWasDisk = false;
@@ -640,19 +662,39 @@ public class Shell {
     // ---- Watching ----
 
     /**
-     * Prints the query's result now and, while the generator runs, again as
-     * its window changes, until Enter or the next statement. Caller holds lock.
+     * The live views, until Enter or the next statement. Caller holds lock.
+     * <ul>
+     *   <li>VIEW: the query's full current result as a table, reprinted
+     *       whenever it changes, at most once a second.</li>
+     *   <li>CHANGELOG: one table that gains a row per change: each new trade,
+     *       or each aggregate (or group) whose value changed.</li>
+     * </ul>
+     * With the generator stopped, both print the result once.
      */
-    private void watch() {
+    private void watch(boolean changes) {
+        changelog = changes;
         boolean live = running;
-        System.out.println(live ? "Watching (Enter to stop):" : "Generator stopped; final result:");
-        printResult(false);
+        String label = query.getFilter() == Filter.ACCEPT_ALL ? windowLabel // a filtered count window keeps matching trades only
+                                                             : windowLabel.replace(" trade", " matching trade");
+        System.out.println((changes ? "Changes over the " : "Current state of the ") + label
+                + (live ? " (Enter to stop):" : " (generator stopped):"));
+        if (changes) {
+            openLiveTable();
+            printResult(false);
+            if (!live) closeLiveTable();
+        } else {
+            lastSnapshot = null;
+            printSnapshot();
+        }
         if (live) startWatching();
     }
 
     /** Caller holds lock. */
     private void startWatching() {
-        query.setOnUpdate(w -> printResult(true));
+        query.setOnUpdate(w -> {
+            if (changelog) printResult(true);
+            else snapshotSoon();
+        });
         watching = true;
     }
 
@@ -660,9 +702,78 @@ public class Shell {
     private void resumeWatching() {
         synchronized (lock) {
             if (!running) return;
-            System.out.println("Still watching (Enter to stop).");
+            System.out.println("Still watching (Enter to stop):");
+            if (changelog) openLiveTable();
             startWatching();
         }
+    }
+
+    /** VIEW: prints a snapshot if the last one is at least a second old; otherwise remembers that one is due. Caller holds lock. */
+    private void snapshotSoon() {
+        if (System.nanoTime() - lastSnapshotNanos >= 1_000_000_000L) printSnapshot();
+        else snapshotDue = true;
+    }
+
+    /**
+     * VIEW: the live query's whole result as one table, under the time of
+     * the newest trade: the window's trades (SELECT *), one row of
+     * aggregates, or one row per group. Skipped if nothing changed since
+     * the last one. Caller holds lock.
+     */
+    private void printSnapshot() {
+        snapshotDue = false;
+        lastSnapshotNanos = System.nanoTime();
+        List<DataPoint> contents = query.getWindow().contents();
+        List<Aggregator> aggs = query.getAggregators();
+        List<String> headers = new ArrayList<>();
+        List<List<String>> rows = new ArrayList<>();
+        boolean[] right;
+        if (aggs.isEmpty()) {
+            headers.addAll(List.of("time", "ticker", "side", "price", "qty"));
+            right = new boolean[] {false, false, false, true, true};
+            for (DataPoint p : contents) {
+                rows.add(List.of(DataPoint.formatTimestamp(p.getTimestampMillis()), p.getSymbol(), p.getSide().name(),
+                        String.format("%.2f", p.getPrice()), String.valueOf(p.getQuantity())));
+            }
+        } else if (!(aggs.get(0) instanceof GroupByAggregator)) {
+            List<String> row = new ArrayList<>();
+            for (Aggregator a : aggs) {
+                headers.add(a.describe());
+                row.add(fmt(a.result()));
+            }
+            rows.add(row);
+            right = new boolean[headers.size()];
+            Arrays.fill(right, true);
+        } else {
+            headers.add(queryGroupBy.label());
+            Map<String, List<String>> groups = new TreeMap<>();
+            for (Aggregator a : aggs) {
+                headers.add(((GroupByAggregator) a).innerLabel());
+                ((GroupByAggregator) a).results().forEach((group, v) ->
+                        groups.computeIfAbsent(group, k -> new ArrayList<>()).add(fmt(v)));
+            }
+            groups.forEach((k, v) -> {
+                List<String> row = new ArrayList<>();
+                row.add(k);
+                row.addAll(v);
+                rows.add(row);
+            });
+            right = new boolean[headers.size()];
+            Arrays.fill(right, true);
+            right[0] = false;
+        }
+
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        PrintStream table = new PrintStream(buf, true);
+        if (rows.isEmpty()) table.println("(no trades in the window)");
+        else Table.fit(headers, right, rows).print(table, rows);
+        String text = buf.toString();
+        if (text.equals(lastSnapshot)) return;
+        lastSnapshot = text;
+        DataPoint newest = contents.isEmpty() ? null : contents.get(contents.size() - 1);
+        System.out.println();
+        System.out.println(newest == null ? "-" : DataPoint.formatTimestamp(newest.getTimestampMillis()));
+        System.out.print(text);
     }
 
     private boolean isWatching() {
@@ -677,12 +788,13 @@ public class Shell {
         }
     }
 
-    /** Ends the live view, if there is one; returns whether there was. */
+    /** Ends the live view, if there is one, closing its table; returns whether there was one. */
     private boolean stopWatching() {
         synchronized (lock) {
             boolean was = watching;
             if (query != null) query.setOnUpdate(null);
             watching = false;
+            if (was) closeLiveTable();
             return was;
         }
     }
@@ -699,43 +811,106 @@ public class Shell {
     }
 
     /**
-     * Without aggregates: the whole window, or on an {@code update} just the
-     * trade that came in and the window's size. With aggregates: the time of the newest trade
-     * and every aggregate's value, on one line (with GROUP BY, one line per
-     * aggregate listing each group's value); an update whose values didn't
-     * change prints nothing. Caller holds lock.
+     * Prints the header of the live view's table. Its columns depend on the
+     * query: the trades (SELECT *), the time and each aggregate, or the time,
+     * the group and each aggregate. Widths are fixed up front, since rows
+     * arrive one at a time. Caller holds lock.
+     */
+    private void openLiveTable() {
+        List<String> headers = new ArrayList<>();
+        List<Integer> widths = new ArrayList<>();
+        List<Boolean> right = new ArrayList<>();
+        headers.add("time");
+        widths.add(12);
+        right.add(false);
+        if (queryAggs.isEmpty()) {
+            for (String h : List.of("ticker", "side", "price", "qty")) headers.add(h);
+            widths.addAll(List.of(6, 4, 9, 4));
+            right.addAll(List.of(false, false, true, true));
+        } else {
+            if (queryGroupBy != null) {
+                headers.add(queryGroupBy.label());
+                widths.add(queryGroupBy.width());
+                right.add(false);
+            }
+            for (Supplier<Aggregator> a : queryAggs) {
+                headers.add(a.get().describe());
+                widths.add(9);
+                right.add(true);
+            }
+        }
+        int[] w = new int[widths.size()];
+        boolean[] r = new boolean[right.size()];
+        for (int i = 0; i < w.length; i++) {
+            w[i] = widths.get(i);
+            r[i] = right.get(i);
+        }
+        liveTable = Table.fixed(headers, r, w);
+        liveTable.printHeader(System.out);
+        lastValues = null;
+        lastGroups = new HashMap<>();
+    }
+
+    /** Prints the live table's bottom border, if it is open. Caller holds lock. */
+    private void closeLiveTable() {
+        if (liveTable == null) return;
+        System.out.println(liveTable.border());
+        liveTable = null;
+    }
+
+    /**
+     * Rows for the live view's table. Without aggregates: the whole window,
+     * or on an {@code update} just the trade that came in. With aggregates:
+     * one row of values, or with GROUP BY one row per group; on an update
+     * only the rows whose values changed (a group that emptied shows "-").
+     * Caller holds lock.
      */
     private void printResult(boolean update) {
         List<DataPoint> contents = query.getWindow().contents();
         DataPoint newest = contents.isEmpty() ? null : contents.get(contents.size() - 1); // the newest point is last
+        String time = newest == null ? "-" : DataPoint.formatTimestamp(newest.getTimestampMillis());
         List<Aggregator> aggs = query.getAggregators();
         if (aggs.isEmpty()) {
-            if (update) { // one line per new trade; the window was printed in full when VIEW started
-                System.out.println("+ " + newest + "  (" + contents.size() + " in window)");
-                return;
+            for (DataPoint p : update ? List.of(newest) : contents) {
+                System.out.println(liveTable.row(List.of(DataPoint.formatTimestamp(p.getTimestampMillis()), p.getSymbol(),
+                        p.getSide().name(), String.format("%.2f", p.getPrice()), String.valueOf(p.getQuantity()))));
             }
-            System.out.println("Window (" + contents.size() + " trade(s)):");
-            for (DataPoint p : contents) System.out.println("  " + p);
             return;
         }
 
-        StringBuilder values = new StringBuilder();
-        if (aggs.get(0) instanceof GroupByAggregator) { // GROUP BY applies to every aggregate in the list
-            for (Aggregator a : aggs) {
-                StringJoiner groups = new StringJoiner("   ").setEmptyValue("(no trades)");
-                ((GroupByAggregator) a).results().forEach((group, v) -> groups.add(group + " " + fmt(v)));
-                values.append("\n      ").append(((GroupByAggregator) a).innerLabel()).append(": ").append(groups);
-            }
-        } else {
-            StringJoiner line = new StringJoiner("   ", "  ", "");
-            for (Aggregator a : aggs) line.add(a.describe() + " = " + fmt(a.result()));
-            values.append(line);
+        if (!(aggs.get(0) instanceof GroupByAggregator)) { // GROUP BY applies to every aggregate in the list
+            List<String> cells = new ArrayList<>();
+            for (Aggregator a : aggs) cells.add(fmt(a.result()));
+            String text = String.join(" ", cells);
+            if (update && text.equals(lastValues)) return;
+            lastValues = text;
+            List<String> row = new ArrayList<>();
+            row.add(time);
+            row.addAll(cells);
+            System.out.println(liveTable.row(row));
+            return;
         }
-        String text = values.toString();
-        if (update && text.equals(lastValues)) return;
-        lastValues = text;
-        String time = newest == null ? "(empty)" : DataPoint.formatTimestamp(newest.getTimestampMillis());
-        System.out.printf("  %-12s%s%n", time, text);
+
+        Map<String, List<String>> groups = new TreeMap<>();
+        for (Aggregator a : aggs) {
+            ((GroupByAggregator) a).results().forEach((group, v) ->
+                    groups.computeIfAbsent(group, k -> new ArrayList<>()).add(fmt(v)));
+        }
+        for (Map.Entry<String, List<String>> e : groups.entrySet()) {
+            String text = String.join(" ", e.getValue());
+            if (text.equals(lastGroups.get(e.getKey()))) continue;
+            List<String> row = new ArrayList<>(List.of(time, e.getKey()));
+            row.addAll(e.getValue());
+            System.out.println(liveTable.row(row));
+        }
+        for (String gone : lastGroups.keySet()) {
+            if (groups.containsKey(gone)) continue;
+            List<String> row = new ArrayList<>(List.of(time, gone));
+            for (int i = 0; i < aggs.size(); i++) row.add("-");
+            System.out.println(liveTable.row(row));
+        }
+        lastGroups = new HashMap<>();
+        groups.forEach((k, v) -> lastGroups.put(k, String.join(" ", v)));
     }
 
     /** Whole numbers without decimals; the 1e15 cap keeps the long cast exact. */
@@ -745,8 +920,8 @@ public class Shell {
 
     private void requireData() {
         if (all == null) {
-            throw new IllegalArgumentException("Nothing is in LOCAL until GENERATE DATA, e.g."
-                    + " GENERATE DATA window=count size=20; Stored trades work now: SELECT COUNT(*) FROM DISK;");
+            throw new IllegalArgumentException("Nothing is in LOCAL until GENERATION START, e.g."
+                    + " GENERATION START window=count size=20; Stored trades work now: SELECT COUNT(*) FROM DISK;");
         }
     }
 
@@ -758,9 +933,9 @@ public class Shell {
 
     private static void printHelp() {
         System.out.println("Statements end with ; and can span several lines. Keywords are case-insensitive.");
-        System.out.println("  GENERATE DATA window=<count|time> size=<n> [interval=<ms>] [events=<n>] [preload=on|off];");
+        System.out.println("  GENERATION START window=<count|time> size=<n> [interval=<ms>] [events=<n>] [preload=on|off];");
         System.out.println("      Start generating trades. count keeps the last <size> trades, time the last <size> seconds.");
-        System.out.println("      interval: ms between trades (default 400). events: how many (default: until STOP DATA).");
+        System.out.println("      interval: ms between trades (default 400). events: how many (default: until GENERATION STOP).");
         System.out.println("      preload: start the window with the newest stored trades (default on).");
         System.out.println("  SELECT * | <aggregates> FROM LOCAL | FROM DISK [<range>]");
         System.out.println("         [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];");
@@ -777,8 +952,10 @@ public class Shell {
         System.out.println("             WHERE ticker = NVDA GROUP BY BUCKET(1m);");
         System.out.println("  ALSO [SELECT <aggregates>] [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];");
         System.out.println("      Add to the last query: WHERE narrows it, SELECT adds aggregates, GROUP BY / LIMIT replace.");
-        System.out.println("  VIEW;            Watch the live query. Enter stops watching.");
-        System.out.println("  STOP DATA;       Stop the generator.");
+        System.out.println("  VIEW;            Watch the live query's full current result (refreshed up to once a second).");
+        System.out.println("  CHANGELOG;       Watch it as a log instead: one row per new trade or changed value.");
+        System.out.println("                   Enter stops either.");
+        System.out.println("  GENERATION STOP; Stop the generator.");
         System.out.println("  STORAGE;         Show what is stored on disk (--data-dir, default data).");
         System.out.println("  HELP;  EXIT");
         System.out.println("Tickers: " + String.join(", ", FinancialDataGenerator.SYMBOLS));

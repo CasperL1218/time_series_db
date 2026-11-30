@@ -110,6 +110,13 @@ public final class GroupKey {
         return LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneId.systemDefault()).format(BUCKET_TIME);
     }
 
+    /** How wide a key usually prints, for laying out a table before any rows exist. */
+    public int width() {
+        int w = parts.size() - 1; // the spaces between parts
+        for (Part p : parts) w += p.field == null ? 19 : p.field == FieldFilter.Field.SIDE ? 4 : 6;
+        return Math.max(w, label().length());
+    }
+
     /** True if this key has a BUCKET part. */
     public boolean hasBucket() {
         for (Part p : parts) if (p.field == null) return true;

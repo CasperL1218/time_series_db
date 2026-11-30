@@ -30,12 +30,12 @@ javac -d out (Get-ChildItem -Recurse -Filter *.java src/main/java,src/test/java)
 
 A first session:
 ```sql
-GENERATE DATA window=count size=20;
+GENERATION START window=count size=20;
 SELECT AVG(price), COUNT(*) FROM LOCAL GROUP BY ticker;
 VIEW;
 -- press Enter to stop watching
 SELECT COUNT(*), AVG(price) FROM DISK LAST 10m WHERE ticker = AAPL;
-STOP DATA;
+GENERATION STOP;
 EXIT
 ```
 
@@ -60,7 +60,7 @@ There are two query paths, and you choose one with `FROM`:
   filter and aggregates, over one sequential scan.
 
 The disk is read only by `FROM DISK`, by `STORAGE`, and once per
-`GENERATE DATA`. That last read fills the new window with the newest stored
+`GENERATION START`. That last read fills the new window with the newest stored
 trades and continues each ticker's price from its last stored value, so a
 restart picks up where it left off.
 
@@ -114,7 +114,7 @@ alone, so it has no ties to the query code.
   scan can run while trades are still being appended.
 - **Durability:**
   - Writes are buffered (64 KB) and fsynced about once a second while
-    appending, as well as on `STOP DATA` and `EXIT`.
+    appending, as well as on `GENERATION STOP` and `EXIT`.
   - A process crash loses at most the unflushed buffer.
 - **Recovery:**
   - On open, a half-written record at the end of the newest segment is moved
@@ -131,12 +131,13 @@ case-insensitive.
 
 | Statement | What it does |
 |---|---|
-| `GENERATE DATA window=<count\|time> size=<n> [interval=<ms>] [events=<n>] [preload=on\|off];` | Start generating trades in the background. `count` keeps the last `n` trades and `time` the last `n` seconds. `interval` is the time between trades (default 400 ms). `events` is how many to make (default: until `STOP DATA`). `preload` fills the window from disk first (default `on`). |
+| `GENERATION START window=<count\|time> size=<n> [interval=<ms>] [events=<n>] [preload=on\|off];` | Start generating trades in the background. `count` keeps the last `n` trades and `time` the last `n` seconds. `interval` is the time between trades (default 400 ms). `events` is how many to make (default: until `GENERATION STOP`). `preload` fills the window from disk first (default `on`). |
 | `SELECT ... FROM LOCAL ...;` | Define a live query over the window. Prints how many trades match. |
 | `SELECT ... FROM DISK ...;` | Run a query over the stored trades and print the result. Works without the generator running. |
 | `ALSO ...;` | Add to the last query: `WHERE` narrows it (AND), `SELECT` adds aggregates, `GROUP BY` and `LIMIT` replace theirs. A disk query is run again. |
-| `VIEW;` | Watch the live query. It prints new trades, or a line whenever an aggregate changes. Enter stops watching. |
-| `STOP DATA;` | Stop the generator. The window can still be queried. |
+| `VIEW;` | Watch the live query's full current result, refreshed up to once a second. Enter stops watching. |
+| `CHANGELOG;` | Watch the live query as a log: one row per new trade or changed value. Enter stops watching. |
+| `GENERATION STOP;` | Stop the generator. The window can still be queried. |
 | `STORAGE;` | Show what's on disk: records, segments, bytes, how many are fsynced. |
 | `HELP;` / `EXIT` | |
 
@@ -187,15 +188,48 @@ SELECT OPEN(price), MAX(price), MIN(price), CLOSE(price)
 SELECT COUNT(*) FROM DISK SINCE 09:30 GROUP BY BUCKET(1h), side;
 ```
 
-Output of a disk query:
+Results print as ASCII tables. A disk query prints its table and a summary line:
 ```
-tsdb> SELECT COUNT(*), AVG(price) FROM DISK GROUP BY ticker;
-  ticker  COUNT(*)  AVG(price)
-  ------  --------  ----------
-  AAPL         323      319.74
-  AMZN         341      497.14
-  ...
-(2000 trade(s) matched, 14 ms)
+tsdb> SELECT COUNT(*), AVG(price) FROM DISK GROUP BY ticker LIMIT 4;
++--------+----------+------------+
+| ticker | COUNT(*) | AVG(price) |
++--------+----------+------------+
+| AAPL   |      326 |     374.08 |
+| AMZN   |      301 |     425.13 |
+| GOOG   |      356 |      86.73 |
+| MSFT   |      367 |     101.68 |
++--------+----------+------------+
+4 rows (2 more, raise LIMIT) from 2000 trades, 16 ms
+```
+
+There are two ways to watch a live query:
+
+- **`VIEW;`** shows its full current result as a table. It is reprinted
+  whenever the result changes, at most once a second, under the time of the
+  newest trade.
+- **`CHANGELOG;`** shows a log instead: one table that gains a row per new
+  trade, or with aggregates a row per value that changed (`-` means a group
+  left the window).
+
+With a count window, each new trade pushes the oldest one out, so a
+`GROUP BY ticker` changes two groups per trade.
+
+```
+tsdb> SELECT COUNT(*), AVG(price) FROM LOCAL GROUP BY ticker;
+10 of 10 trades match. VIEW; to watch.
+tsdb> VIEW;
+Current state of the last 10 trades (Enter to stop):
+
+01:09:16.443
++--------+----------+------------+
+| ticker | COUNT(*) | AVG(price) |
++--------+----------+------------+
+| AAPL   |        1 |     354.92 |
+| AMZN   |        2 |     244.46 |
+| GOOG   |        4 |     208.70 |
+| MSFT   |        1 |     117.34 |
+| NVDA   |        2 |     221.25 |
++--------+----------+------------+
 ```
 
 ## Tests

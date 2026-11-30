@@ -9,6 +9,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
@@ -34,7 +35,7 @@ public final class DiskQuery {
     /** Rows printed when no LIMIT is given: SELECT * trades, or GROUP BY groups. */
     public static final int DEFAULT_LIMIT = 100;
 
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS");
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS");
 
     private final QueryParser.TimeRange range;     // null = the whole log
     private final Filter filter;
@@ -141,9 +142,9 @@ public final class DiskQuery {
     }
 
     /**
-     * Prints a run's result (the trades, one line of aggregates, or a table
-     * of groups) and then one short line: how many trades matched, how long
-     * the scan took, and whether LIMIT cut anything off.
+     * Prints a run's result as a table (the trades, one row of aggregates, or
+     * one row per group) and then one short line: how many rows, how many
+     * trades matched, how long the scan took, and whether LIMIT cut anything.
      */
     public void print(Result r, PrintStream out) {
         if (r.storeEmpty) {
@@ -152,82 +153,63 @@ public final class DiskQuery {
         }
         String ms = String.format("%.0f ms", r.elapsedNanos / 1e6);
         if (aggs.isEmpty()) {
-            for (Row row : r.rows) {
-                DataPoint p = row.point();
-                out.printf("  %8d  %s  %-5s %-4s $%-10.2f qty=%d%n", row.seq(), time(p.getTimestampMillis()),
-                        p.getSymbol(), p.getSide(), p.getPrice(), p.getQuantity());
+            List<List<String>> rows = new ArrayList<>();
+            for (Row row : r.rows) rows.add(tradeCells(row));
+            if (!rows.isEmpty()) {
+                Table.fit(TRADE_HEADERS, TRADE_RIGHT, rows).print(out, rows);
             }
-            out.println(r.truncated ? "(first " + r.rows.size() + " shown, more match; raise LIMIT, " + ms + ")"
-                                    : "(" + r.matched + " trade(s), " + ms + ")");
+            out.println(r.truncated ? Table.count(rows.size(), "row") + ", more match (raise LIMIT), " + ms
+                                    : Table.count(rows.size(), "row") + ", " + ms);
             return;
         }
+
+        List<String> headers = new ArrayList<>();
+        List<List<String>> rows = new ArrayList<>();
         int hidden = 0;
         if (groupBy == null) {
-            StringBuilder line = new StringBuilder("  ");
-            for (int i = 0; i < r.aggregators.size(); i++) {
-                Aggregator a = r.aggregators.get(i);
-                if (i > 0) line.append("   ");
-                line.append(a.describe()).append(" = ").append(Shell.fmt(a.result()));
-            }
-            out.println(line);
-        } else {
-            hidden = printTable(r, out);
-        }
-        out.println("(" + r.matched + " trade(s) matched" + (hidden > 0 ? "; " + hidden + " more group(s), raise LIMIT" : "")
-                + ", " + ms + ")");
-    }
-
-    /**
-     * GROUP BY: one row per group, one column per aggregate. Every aggregator
-     * saw the same points, so they share groups. Returns how many groups
-     * LIMIT left out.
-     */
-    private int printTable(Result r, PrintStream out) {
-        List<String> header = new ArrayList<>();
-        header.add(groupBy.label());
-        SortedMap<String, List<String>> rows = new TreeMap<>();
-        for (Aggregator a : r.aggregators) {
-            GroupByAggregator g = (GroupByAggregator) a;
-            header.add(g.innerLabel());
-            for (Map.Entry<String, Double> e : g.results().entrySet()) {
-                rows.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(Shell.fmt(e.getValue()));
-            }
-        }
-        if (rows.isEmpty()) return 0;
-        int max = limit();
-        List<List<String>> shown = new ArrayList<>();
-        for (Map.Entry<String, List<String>> e : rows.entrySet()) {
-            if (shown.size() == max) break;
             List<String> row = new ArrayList<>();
-            row.add(e.getKey());
-            row.addAll(e.getValue());
-            shown.add(row);
+            for (Aggregator a : r.aggregators) {
+                headers.add(a.describe());
+                row.add(Shell.fmt(a.result()));
+            }
+            rows.add(row);
+        } else {
+            headers.add(groupBy.label());
+            SortedMap<String, List<String>> groups = new TreeMap<>();
+            for (Aggregator a : r.aggregators) { // every aggregator saw the same trades, so they share groups
+                GroupByAggregator g = (GroupByAggregator) a;
+                headers.add(g.innerLabel());
+                for (Map.Entry<String, Double> e : g.results().entrySet()) {
+                    groups.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(Shell.fmt(e.getValue()));
+                }
+            }
+            for (Map.Entry<String, List<String>> e : groups.entrySet()) {
+                if (rows.size() == limit()) break;
+                List<String> row = new ArrayList<>();
+                row.add(e.getKey());
+                row.addAll(e.getValue());
+                rows.add(row);
+            }
+            hidden = groups.size() - rows.size();
         }
-        int[] width = new int[header.size()];
-        for (int i = 0; i < width.length; i++) width[i] = header.get(i).length();
-        for (List<String> row : shown) {
-            for (int i = 0; i < width.length; i++) width[i] = Math.max(width[i], row.get(i).length());
-        }
-        out.println(tableLine(header, width));
-        StringBuilder rule = new StringBuilder("  ");
-        for (int i = 0; i < width.length; i++) rule.append(i == 0 ? "" : "  ").append("-".repeat(width[i]));
-        out.println(rule);
-        for (List<String> row : shown) out.println(tableLine(row, width));
-        return rows.size() - shown.size();
+        boolean[] right = new boolean[headers.size()];
+        Arrays.fill(right, true);
+        if (groupBy != null) right[0] = false; // the group column is text
+        if (!rows.isEmpty()) Table.fit(headers, right, rows).print(out, rows);
+        out.println(Table.count(rows.size(), "row") + (hidden > 0 ? " (" + hidden + " more, raise LIMIT)" : "")
+                + " from " + Table.count(r.matched, "trade") + ", " + ms);
     }
 
-    /** The group column left-aligned, the numbers right-aligned. */
-    private static String tableLine(List<String> cells, int[] width) {
-        StringBuilder sb = new StringBuilder("  ");
-        for (int i = 0; i < cells.size(); i++) {
-            if (i > 0) sb.append("  ");
-            String fmt = i == 0 ? "%-" + width[i] + "s" : "%" + width[i] + "s";
-            sb.append(String.format(fmt, cells.get(i)));
-        }
-        return sb.toString().stripTrailing();
+    static final List<String> TRADE_HEADERS = List.of("seq", "time", "ticker", "side", "price", "qty");
+    static final boolean[] TRADE_RIGHT = {true, false, false, false, true, true};
+
+    private static List<String> tradeCells(Row row) {
+        DataPoint p = row.point();
+        return List.of(String.valueOf(row.seq()), time(p.getTimestampMillis()), p.getSymbol(), p.getSide().name(),
+                String.format("%.2f", p.getPrice()), String.valueOf(p.getQuantity()));
     }
 
-    /** e.g. 2026-11-20T11:14:03.221 in the local zone; the open ends of a range print as "start" / "end". */
+    /** e.g. 2026-11-20 11:14:03.221 in the local zone; the open ends of a range print as "start" / "end". */
     static String time(long epochMillis) {
         if (epochMillis == Long.MIN_VALUE) return "start";
         if (epochMillis == Long.MAX_VALUE) return "end";
