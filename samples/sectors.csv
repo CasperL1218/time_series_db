@@ -1,0 +1,6 @@
+ticker,sector,company,exchange
+AAPL,Tech,Apple Inc.,NASDAQ
+MSFT,Tech,Microsoft Corp.,NASDAQ
+GOOG,Tech,"Alphabet, Inc.",NASDAQ
+NVDA,Tech,NVIDIA Corp.,NASDAQ
+AMZN,Retail,"Amazon.com, Inc.",NASDAQ
