@@ -1,4 +1,4 @@
-package com.tsdb;
+package com.tsdb.data;
 
 /**
  * A single simulated financial event: a trade of some quantity of a stock

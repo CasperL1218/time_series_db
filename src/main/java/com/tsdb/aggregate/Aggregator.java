@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.aggregate;
+
+import com.tsdb.data.DataPoint;
 
 /**
  * An incrementally maintained aggregate over the current window contents.
@@ -21,6 +23,6 @@ public interface Aggregator {
     /** Current value over the window; Double.NaN if the window is empty. */
     double result();
 
-    /** Display label, e.g. "AVERAGE price". */
+    /** Display label, e.g. "AVG(price)". */
     String describe();
 }

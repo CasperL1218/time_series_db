@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.filter;
+
+import com.tsdb.data.DataPoint;
 
 import java.util.ArrayList;
 import java.util.Collections;

@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.filter;
+
+import com.tsdb.data.DataPoint;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -24,7 +26,7 @@ public final class AndFilter implements Filter {
         return true;
     }
 
-    /** OR groups are wrapped in (), since AND binds tighter; the parser never builds these, but Shell's ALSO FILTER does. */
+    /** OR groups are wrapped in (), since AND binds tighter; the parser never builds these, but ALSO WHERE does. */
     @Override
     public String describe() {
         StringBuilder sb = new StringBuilder();

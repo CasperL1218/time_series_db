@@ -1,4 +1,7 @@
-package com.tsdb;
+package com.tsdb.aggregate;
+
+import com.tsdb.data.DataPoint;
+import com.tsdb.filter.FieldFilter;
 
 /** Running mean of a numeric field over the window. */
 public final class AvgAgg extends FieldAggregator {
@@ -13,5 +16,5 @@ public final class AvgAgg extends FieldAggregator {
 
     @Override public double result() { return n == 0 ? Double.NaN : sum / n; }
 
-    @Override protected String name() { return "AVERAGE"; }
+    @Override protected String name() { return "AVG"; }
 }

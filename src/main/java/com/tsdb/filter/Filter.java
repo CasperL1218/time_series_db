@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.filter;
+
+import com.tsdb.data.DataPoint;
 
 /**
  * A predicate over incoming events. The engine applies the filter BEFORE the
@@ -11,7 +13,7 @@ public interface Filter {
     /** @return true if the point should enter the window. */
     boolean test(DataPoint p);
 
-    /** Human-readable form for the display header, e.g. "symbol=AAPL AND price>200". */
+    /** Human-readable form for the display header, e.g. "ticker=AAPL AND price>200". */
     String describe();
 
     /** Default filter: lets every event through. */

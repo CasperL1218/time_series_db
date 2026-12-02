@@ -1,5 +1,13 @@
 package com.tsdb;
 
+import com.tsdb.data.DataPoint;
+import com.tsdb.engine.CountWindow;
+import com.tsdb.engine.StreamEngine;
+import com.tsdb.filter.AndFilter;
+import com.tsdb.filter.Filter;
+import com.tsdb.filter.FilterParser;
+import com.tsdb.filter.OrFilter;
+
 import java.util.List;
 import java.util.Objects;
 
@@ -47,14 +55,14 @@ public class FilterTest {
     }
 
     private static void testTextOperators() {
-        expect("symbol=AAPL",  AAPL_BUY_250_100, true);
-        expect("symbol=AAPL",  NVDA_BUY_200_50, false);
-        expect("symbol!=AAPL", NVDA_BUY_200_50, true);
-        expect("symbol!=AAPL", AAPL_BUY_250_100, false);
+        expect("ticker=AAPL",  AAPL_BUY_250_100, true);
+        expect("ticker=AAPL",  NVDA_BUY_200_50, false);
+        expect("ticker!=AAPL", NVDA_BUY_200_50, true);
+        expect("ticker!=AAPL", AAPL_BUY_250_100, false);
         expect("side=BUY",     AAPL_BUY_250_100, true);
         expect("side=BUY",     AAPL_SELL_150_400, false);
         expect("side!=BUY",    AAPL_SELL_150_400, true);
-        expect("symbol=aapl",  AAPL_BUY_250_100, true);   // case-insensitive values
+        expect("ticker=aapl",  AAPL_BUY_250_100, true);   // case-insensitive values
         expect("side=sell",    MSFT_SELL_320_500, true);
     }
 
@@ -66,9 +74,9 @@ public class FilterTest {
         expect("price<200",    AAPL_SELL_150_400, true);
         expect("price>=320.5", MSFT_SELL_320_500, true);
         expect("price<=150",   AAPL_SELL_150_400, true);
-        expect("quantity>100", AAPL_SELL_150_400, true);
-        expect("quantity<100", NVDA_BUY_200_50, true);
-        expect("quantity=50",  NVDA_BUY_200_50, true);
+        expect("qty>100", AAPL_SELL_150_400, true);
+        expect("qty<100", NVDA_BUY_200_50, true);
+        expect("qty=50",  NVDA_BUY_200_50, true);
         expect("qty<=100",     AAPL_BUY_250_100, true);   // qty alias
     }
 
@@ -81,28 +89,28 @@ public class FilterTest {
 
     private static void testParserFormatting() {
         expect("  price  >  200  ",     AAPL_BUY_250_100, true);   // spaces
-        expect("symbol = 'AAPL'",       AAPL_BUY_250_100, true);   // single quotes
-        expect("symbol=\"AAPL\"",       AAPL_BUY_250_100, true);   // double quotes
+        expect("ticker = 'AAPL'",       AAPL_BUY_250_100, true);   // single quotes
+        expect("ticker=\"AAPL\"",       AAPL_BUY_250_100, true);   // double quotes
         expect("price==250",            AAPL_BUY_250_100, true);   // ==
         expect("PRICE>200 and Side=buy", AAPL_BUY_250_100, true);  // case-insensitive keywords/fields
     }
 
     private static void testAnd() {
-        expect("symbol=AAPL AND price>200", AAPL_BUY_250_100, true);
-        expect("symbol=AAPL AND price>200", AAPL_SELL_150_400, false);
-        expect("symbol=AAPL AND price>200", MSFT_SELL_320_500, false);
-        expect("symbol=AAPL AND side=SELL AND quantity>=400", AAPL_SELL_150_400, true);
+        expect("ticker=AAPL AND price>200", AAPL_BUY_250_100, true);
+        expect("ticker=AAPL AND price>200", AAPL_SELL_150_400, false);
+        expect("ticker=AAPL AND price>200", MSFT_SELL_320_500, false);
+        expect("ticker=AAPL AND side=SELL AND qty>=400", AAPL_SELL_150_400, true);
     }
 
     private static void testOr() {
-        expect("symbol=AAPL OR symbol=NVDA", NVDA_BUY_200_50, true);
-        expect("symbol=AAPL OR symbol=NVDA", AAPL_SELL_150_400, true);
-        expect("symbol=AAPL OR symbol=NVDA", MSFT_SELL_320_500, false);
+        expect("ticker=AAPL OR ticker=NVDA", NVDA_BUY_200_50, true);
+        expect("ticker=AAPL OR ticker=NVDA", AAPL_SELL_150_400, true);
+        expect("ticker=AAPL OR ticker=NVDA", MSFT_SELL_320_500, false);
     }
 
     private static void testPrecedence() {
-        // AND binds tighter than OR: (symbol=AAPL AND price>200) OR symbol=NVDA
-        String q = "symbol=AAPL AND price>200 OR symbol=NVDA";
+        // AND binds tighter than OR: (ticker=AAPL AND price>200) OR ticker=NVDA
+        String q = "ticker=AAPL AND price>200 OR ticker=NVDA";
         expect(q, AAPL_BUY_250_100, true);    // left group
         expect(q, NVDA_BUY_200_50, true);     // right group
         expect(q, AAPL_SELL_150_400, false);  // AAPL but price too low, not NVDA
@@ -116,21 +124,21 @@ public class FilterTest {
     }
 
     private static void testDescribe() {
-        Filter f = FilterParser.parse("symbol=AAPL AND price>200 OR side!=buy");
-        check("describe() shows AND grouping", f.describe(), "(symbol=AAPL AND price>200) OR side!=BUY");
-        check("ticker is another name for symbol", FilterParser.parse("ticker = nvda").describe(), "symbol=NVDA");
+        Filter f = FilterParser.parse("ticker=AAPL AND price>200 OR side!=buy");
+        check("describe() shows AND grouping", f.describe(), "(ticker=AAPL AND price>200) OR side!=BUY");
+        check("ticker values are upper-cased", FilterParser.parse("ticker = nvda").describe(), "ticker=NVDA");
 
-        Filter andOfOr = new AndFilter(List.of(FilterParser.parse("symbol=AAPL OR symbol=NVDA"), FilterParser.parse("price<200")));
-        check("describe() wraps OR inside AND", andOfOr.describe(), "(symbol=AAPL OR symbol=NVDA) AND price<200");
+        Filter andOfOr = new AndFilter(List.of(FilterParser.parse("ticker=AAPL OR ticker=NVDA"), FilterParser.parse("price<200")));
+        check("describe() wraps OR inside AND", andOfOr.describe(), "(ticker=AAPL OR ticker=NVDA) AND price<200");
 
         // Whole numbers too big for a long used to print as Long.MAX_VALUE.
         check("describe() of a huge whole number", FilterParser.parse("price<1e300").describe(), "price<1.0E300");
-        check("describe() of a big but exact whole number", FilterParser.parse("qty<123456789012").describe(), "quantity<123456789012");
+        check("describe() of a big but exact whole number", FilterParser.parse("qty<123456789012").describe(), "qty<123456789012");
     }
 
     private static void testEngineSkipsFilteredPoints() {
         CountWindow w = new CountWindow(2);
-        StreamEngine e = new StreamEngine(w, FilterParser.parse("symbol=AAPL"), List.of());
+        StreamEngine e = new StreamEngine(w, FilterParser.parse("ticker=AAPL"), List.of());
         e.processUpdate(AAPL_BUY_250_100);
         e.processUpdate(NVDA_BUY_200_50);
         e.processUpdate(MSFT_SELL_320_500);
@@ -148,15 +156,17 @@ public class FilterTest {
         bad("volume>10");             // unknown field
         bad("price=>200");            // unknown operator
         bad("price<>200");            // unsupported operator
-        bad("symbol>AAPL");           // ordering op on text field
+        bad("ticker>AAPL");           // ordering op on text field
         bad("side=HOLD");             // invalid side
         bad("price>200 AND");         // dangling AND
-        bad("OR symbol=AAPL");        // leading OR
+        bad("OR ticker=AAPL");        // leading OR
         bad("price>200 AND AND side=BUY"); // doubled keyword
-        bad("(symbol=AAPL)");         // parentheses unsupported
-        bad("symbol=AAPL price>200"); // missing AND/OR between conditions
+        bad("(ticker=AAPL)");         // parentheses unsupported
+        bad("ticker=AAPL price>200"); // missing AND/OR between conditions
         bad("price>NaN");             // not a finite number
-        bad("symbol");                // no operator at all
+        bad("ticker");                // no operator at all
+        bad("symbol=AAPL");           // one name per field: ticker
+        bad("quantity>10");           // one name per field: qty
     }
 
     // --- helpers ---

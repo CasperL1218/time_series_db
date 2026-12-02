@@ -1,4 +1,7 @@
-package com.tsdb;
+package com.tsdb.aggregate;
+
+import com.tsdb.data.DataPoint;
+import com.tsdb.filter.FieldFilter;
 
 /** Running sum of a numeric field over the window. */
 public final class SumAgg extends FieldAggregator {

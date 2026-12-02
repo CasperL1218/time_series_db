@@ -1,5 +1,10 @@
 package com.tsdb;
 
+import com.tsdb.data.DataPoint;
+import com.tsdb.engine.CountWindow;
+import com.tsdb.engine.StreamEngine;
+import com.tsdb.engine.TimeWindow;
+
 import java.util.List;
 import java.util.Objects;
 

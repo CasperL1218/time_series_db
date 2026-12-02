@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.aggregate;
+
+import com.tsdb.filter.FieldFilter;
 
 /** Maximum of a numeric field over the window. */
 public final class MaxAgg extends ExtremumAgg {

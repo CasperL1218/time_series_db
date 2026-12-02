@@ -1,6 +1,7 @@
-package com.tsdb;
+package com.tsdb.data;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 /**
@@ -39,6 +40,19 @@ public class FinancialDataGenerator {
         this.lastPrice = new double[SYMBOLS.size()];
         for (int i = 0; i < SYMBOLS.size(); i++) {
             lastPrice[i] = 50 + random.nextDouble() * 450; // seed price in [$50, $500)
+        }
+    }
+
+    /**
+     * Continues each listed symbol's random walk from the given price instead
+     * of a random one, e.g. the last stored price, so a new run picks up
+     * where the previous one left off. Symbols the generator doesn't trade
+     * are ignored.
+     */
+    public void startPricesAt(Map<String, Double> prices) {
+        for (int i = 0; i < SYMBOLS.size(); i++) {
+            Double p = prices.get(SYMBOLS.get(i));
+            if (p != null && p >= 1.0 && Double.isFinite(p)) lastPrice[i] = p;
         }
     }
 

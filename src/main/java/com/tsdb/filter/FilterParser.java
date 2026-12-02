@@ -1,4 +1,4 @@
-package com.tsdb;
+package com.tsdb.filter;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -13,13 +13,13 @@ import java.util.regex.Pattern;
  *   expr      := andGroup ( OR andGroup )*
  *   andGroup  := condition ( AND condition )*
  *   condition := field op value
- *   field     := symbol | ticker | side | price | quantity | qty
+ *   field     := ticker | side | price | qty
  *   op        := = | == | != | > | < | >= | <=
  *   value     := a single token, optionally quoted (no spaces or = < > !)
  * </pre>
  * AND binds tighter than OR:
- * {@code symbol=AAPL AND price>200 OR symbol=NVDA} means
- * {@code (symbol=AAPL AND price>200) OR symbol=NVDA}.
+ * {@code ticker=AAPL AND price>200 OR ticker=NVDA} means
+ * {@code (ticker=AAPL AND price>200) OR ticker=NVDA}.
  *
  * Values may be quoted ('AAPL' or "AAPL"). Spaces around operators are fine,
  * but AND/OR must be surrounded by whitespace.
@@ -58,7 +58,7 @@ public final class FilterParser {
         return orParts.size() == 1 ? orParts.get(0) : new OrFilter(orParts);
     }
 
-    /** Parses one comparison such as "price>=200" or "symbol = 'AAPL'". */
+    /** Parses one comparison such as "price>=200" or "ticker = 'AAPL'". */
     private static FieldFilter parseCondition(String cond) {
         if (cond == null || cond.trim().isEmpty()) {
             throw new IllegalArgumentException("Empty condition (check for doubled AND/OR)");

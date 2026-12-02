@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.engine;
+
+import com.tsdb.data.DataPoint;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;

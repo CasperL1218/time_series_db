@@ -1,375 +1,310 @@
-# Financial Stream Processing Engine (Java)
+# Time Series DB for Trade Data (Java)
 
-## Overview
-This project started as a proposal for an append-only, disk-backed time
-series database. After discussing scope with Professor Immanuel Trummer
-(CS 5321: Practicum in Database Systems, Cornell University), the
-**pre-fall-break milestone was narrowed**: instead of building persistence
-first, the first deliverable is a small **in-memory stream processing
-engine** for simulated financial data, built around **sliding windows**.
+A small time series database for simulated stock trades, built for CS 5321
+(Practicum in Database Systems, Cornell). It does two things:
 
-Unlike a traditional database, where data sits still and queries come and
-go, a stream processing engine keeps a **standing query** and updates its
-answer as each new event arrives.
+- **Stream processing:** a generator produces trades continuously. Queries
+  over a sliding window of recent trades update as each trade arrives.
+- **Storage:** every trade is appended to a named database on disk (an
+  append-only log), which survives restarts and can be queried by time range.
 
-**Status:**
-- ✅ Sliding windows, count-based and time-based (V1)
-- ✅ Filtering, with compound AND/OR conditions (V2 + V4)
-- ✅ Incremental aggregation: COUNT, SUM, AVERAGE, MIN, MAX, and GROUP BY (V3)
-- ✅ Interactive shell: `GENERATE DATA window=count size=20` starts the
-  generator, then queries (`FILTER ticker = AAPL AND price < 200 AGGREGATE AVERAGE`,
-  `ALSO FILTER ...`) run against the moving window from the same terminal
-- ⏳ Persistence is a later milestone (see [Roadmap](#roadmap))
+Both are driven from one interactive shell with a SQL-like language.
 
-The team has four members: Casper Liao, Daniel Zlotnick, Saanvi
-Ibrahimpatnam, and Jasmine Li.
+Team: Casper Liao, Daniel Zlotnick, Saanvi Ibrahimpatnam, Jasmine Li.
 
-## Current Milestone: Pre-Fall-Break Deliverable
+## Quick start
 
-> Build an in-memory Java stream-processing engine that consumes
-> continuously generated synthetic financial events and maintains either a
-> time-based or count-based sliding window. The window automatically adds
-> new events and evicts expired ones, and continuously displays its current
-> contents. Window type and size are configurable via command-line
-> arguments.
-
-In this project the window type and size are the `window=` and `size=`
-parameters of the shell's `GENERATE DATA` command (see
-[Run the shell](#run-the-shell)).
-
-### Architecture
-
-Each `StreamEngine` runs one event through this pipeline:
-
-```
-FinancialDataGenerator  --generates-->  DataPoint
-                                            |
-                                            v
-                                      StreamEngine.processUpdate(dp)
-                                            |
-                                            v
-                                         Filter  (interface)        -- rejected events are counted and dropped
-                                   FieldFilter / AndFilter / OrFilter
-                                            |  accepted
-                                            v
-                                         Window  (interface)        -- add() returns evicted points
-                                        /        \
-                                CountWindow      TimeWindow
-                               (last N points)  (last T seconds)
-                                            |
-                                            v
-                                     Aggregator(s)  (interface)     -- onInsert(new), then onEvict(each evicted)
-                                            |
-                                            v
-                                    onUpdate listener               -- the shell's live view; only called for accepted events
-```
-
-The shell runs the generator on a background thread and feeds every trade
-to **two** engines with the same window type and size:
-
-```
-                           +--> StreamEngine "all"    (no filter)           keeps every trade, so a new FILTER
-FinancialDataGenerator ----+                                                can start from the whole window
-  (background thread)      +--> StreamEngine "query"  (current filter       what WINDOW and the aggregates show;
-                                                       + aggregators)       rebuilt by every query command
-```
-
-**Core**
-- **`DataPoint`**: an immutable `(timestamp, symbol, price, quantity, side)`
-  trade event, where `side` is `BUY` or `SELL`. A point is never changed
-  after it is created, which fits the project's append-only design.
-- **`FinancialDataGenerator`**: simulates a market feed. Each call to
-  `next()` picks one of `AAPL, MSFT, GOOG, NVDA, AMZN, TSLA`, a side, a
-  quantity in `[1, 500]`, and a price that does a ±$1 random walk per
-  symbol (starting somewhere in $50–$500). The generator keeps its own
-  **simulated clock**, which moves forward by a random delta in
-  `[minDelta, maxDelta)` ms per event. Pass it a `Random` with a fixed
-  seed and it produces the same sequence every time.
-- **`StreamEngine`**: the core engine. For each event,
-  `processUpdate(DataPoint)` runs **filter → window insert/evict →
-  aggregators → notify listener**. It returns `true` if the event passed
-  the filter, and it counts how many events were processed in total and
-  how many the filter rejected.
-
-**Windows**
-- **`Window`**: the interface both window types share. `add()` inserts a
-  point, evicts whatever no longer belongs, and **returns the evicted
-  points**, oldest first, so aggregators can stay in sync. `contents()`
-  returns a copy of the current window, oldest first.
-  - **`CountWindow`**: keeps the most recent `N` points in a `Deque`.
-  - **`TimeWindow`**: keeps every point whose timestamp is within `T` ms
-    of the **latest point's timestamp**, not wall-clock time. The boundary
-    is inclusive, so a point exactly `T` ms old stays in the window.
-
-**Filtering**
-- **`Filter`**: an interface whose `test(DataPoint)` decides whether an
-  event enters the window. `Filter.ACCEPT_ALL` is the default (no filter).
-- **`FieldFilter`**: one comparison on `symbol` (also called `ticker`),
-  `side`, `price`, or `quantity` using `= != > < >= <=`. Text values are
-  compared without regard to case.
-- **`AndFilter` / `OrFilter`**: combine conditions and stop evaluating as
-  soon as the result is known (short-circuit).
-- **`FilterParser`**: turns a condition like `"ticker = AAPL AND price < 200"`
-  into a `Filter` and gives a clear error message for invalid input.
-
-**Aggregation**
-- **`Aggregator`**: an interface with `onInsert` / `onEvict` / `result()`
-  / `describe()`. The engine calls `onInsert` for each accepted point, then
-  `onEvict` for each point that insert pushed out (oldest first), so the
-  result always matches the window without rescanning it. `result()` is
-  `NaN` for an empty window.
-- **`FieldAggregator`**: shared base for aggregators over one numeric
-  field (`price` or `quantity`). It rejects text fields and builds the
-  `NAME field` label, e.g. `AVERAGE price`.
-- **`CountAgg`**, **`SumAgg`**, **`AvgAgg`**: running count / sum /
-  average, O(1) per event. `CountAgg` returns `0` (not `NaN`) for an empty
-  window.
-- **`MinAgg`** / **`MaxAgg`**: sliding-window min / max built on
-  **`ExtremumAgg`**, a monotonic deque that drops points the new point
-  beats or ties. Amortised O(1) per event; relies on FIFO eviction.
-- **`GroupByAggregator`**: one inner aggregator per distinct `symbol` or
-  `side`, for the shell's `GROUP BY`. A group appears with its first point
-  and disappears when its last point is evicted. `results()` returns a
-  sorted map of group → value; `result()` throws, since there is no single
-  value.
-
-**Entry point**
-- **`Shell`**: the interactive shell described below. It parses the
-  commands (aggregates itself, conditions with `FilterParser`), runs the
-  generator thread and the two engines, and prints the live views.
-
-Everything runs in memory, with no disk I/O.
-
-### Project Layout
-
-```
-src/main/java/com/tsdb/   shell, engine, windows, filters, aggregators, generator
-src/test/java/com/tsdb/   self-contained test harnesses (each has a main())
-out/                      compiled classes (git-ignored)
-```
-
-### Build
-
-You only need a **JDK 16 or newer** (the tests use `Stream.toList()`).
-There are no external dependencies and no build tool:
+You need JDK 16 or newer. There are no other dependencies and no build tool.
 
 ```bash
-rm -rf out
-javac -d out $(find src/main/java src/test/java -name "*.java")
+rm -rf out && javac -d out $(find src/main/java src/test/java -name "*.java")
+java -cp out com.tsdb.shell.Shell                 # databases live in ./data
+java -cp out com.tsdb.shell.Shell --data-dir tmp  # or somewhere else
 ```
 
-PowerShell equivalent:
+PowerShell build:
 ```powershell
 Remove-Item -Recurse -Force out -ErrorAction SilentlyContinue
 javac -d out (Get-ChildItem -Recurse -Filter *.java src/main/java,src/test/java).FullName
 ```
 
-### Run the shell
+A first session:
+```sql
+GENERATION START db=main window=count size=20;  -- stores into the database "main"
+SELECT AVG(price), COUNT(*) FROM LOCAL GROUP BY ticker;
+VIEW;
+-- press Enter to stop watching
+SELECT COUNT(*), AVG(price) FROM main LAST 10m WHERE ticker = AAPL;
+GENERATION STOP;
+SHOW DATABASES;
+EXIT
+```
 
-The shell runs the data generator and the queries in one terminal. The
-generator works in the background. `WINDOW` and `AGGREGATE` are **live**:
-they print their result right away and again as the window moves (the
-window after every trade, an aggregate line whenever a value changes),
-until you press **Enter** (an empty line) or type another command, which
-replaces them. `GENERATE DATA` and a `FILTER` without `AGGREGATE` print one
-line and return to the prompt.
+## How it works
+
+```
+                        ┌──> DiskStore.append()   disk: the run's database (db=), in time order
+generator thread ───────┤
+(one trade every        ├──> engine "all"         memory: the sliding window, unfiltered
+ ~interval ms)          └──> engine "query"       memory: window + the live query's filter and aggregates
+
+SELECT ... FROM LOCAL  ->  rebuilds "query" from "all"; VIEW; prints it as it changes
+SELECT ... FROM <db>   ->  scans that database once (time range found by binary search), prints the result
+```
+
+There are two query paths, and you choose one with `FROM`:
+
+- **`FROM LOCAL`** is the live window in memory. The query stands: its
+  aggregates are updated incrementally as trades enter and leave the window,
+  without rescanning it. This path never reads the disk.
+- **`FROM <database>`** is a stored database, e.g. `FROM main`. The query
+  runs once through the same filter and aggregates, over one sequential scan.
+
+Every generated trade is written to a database **and** fed to the window.
+`LOCAL` is an in-memory copy of the newest trades, so live queries never
+re-read a file that grows with every trade; a database query sees
+everything stored, including the trades being generated right now. Each
+database is its own log in a subdirectory of the data directory
+(`data/main/`, `data/test/`, ...). `GENERATION START db=<name> ...`
+says which one a run writes to (it's required), and creates it if needed.
+A new run continues each ticker's price from its last stored one, so prices
+don't jump between runs. Trades stored directly in the data directory by an
+older version (before named databases) are moved into `main` on first start.
+
+### Engine
+
+Each trade goes through **filter → window → aggregates**:
+
+- **`data`:**
+  - `DataPoint` is an immutable trade with a timestamp, ticker, price, qty
+    and side (BUY/SELL).
+  - `FinancialDataGenerator` makes trades for AAPL, MSFT, GOOG, NVDA, AMZN
+    and TSLA. Each price does a ±$1 random walk, and the generator keeps its
+    own simulated clock.
+- **`engine`:**
+  - `StreamEngine` runs one trade through the filter, the window and the
+    aggregators.
+  - `CountWindow` keeps the last N trades.
+  - `TimeWindow` keeps the last T seconds, measured by trade timestamps, not
+    the wall clock.
+  - A window's `add()` returns what it evicted, so the aggregates can
+    subtract it.
+- **`filter`:** `FieldFilter` (one comparison) and `AndFilter` / `OrFilter`,
+  built by `FilterParser`.
+- **`aggregate`:** each aggregate gets `onInsert` and `onEvict` calls.
+  - `CountAgg`, `SumAgg` and `AvgAgg` cost O(1) per trade.
+  - `MinAgg` and `MaxAgg` use a monotonic deque (amortised O(1)).
+  - `OpenAgg` and `CloseAgg` give the first and last trade's value.
+  - `GroupByAggregator` runs one copy per group. `GroupKey` defines the group:
+    ticker, side and/or a time bucket.
+- **`shell`:**
+  - `Shell` is the REPL.
+  - `QueryParser` parses the statements.
+  - `DiskQuery` runs a query over a database.
+  - `Databases` opens, lists and drops the named databases.
+  - `TimeLiterals` parses durations and times.
+  - `Table` prints the ASCII result tables.
+
+### Storage (`com.tsdb.storage`)
+
+The log is append-only and uses only the JDK. It depends on `DataPoint`
+alone, so it has no ties to the query code.
+
+- **Records:** each trade is a fixed 32-byte binary record, ending in a
+  CRC32C checksum.
+- **Segments:**
+  - The log is split into segment files `seg-<baseSeq>.tsd` of up to 1,048,576
+    records (32 MiB). Only the newest segment is written to.
+  - A record's sequence number is `baseSeq + index`. Its position in the file
+    follows from that, so no index is needed.
+- **Time order:** timestamps never decrease across the log, and `append`
+  rejects an older trade. A time range is therefore found by binary search,
+  first over the segments and then within one.
+- **Reads:** `scanAll()`, `scanFromSeq(seq)` and `scan(fromTs, toTs)` return a
+  cursor. A cursor reads 64 KB at a time and sees a snapshot of the log, so a
+  scan can run while trades are still being appended.
+- **Durability:**
+  - Writes are buffered (64 KB) and fsynced about once a second while
+    appending, as well as on `GENERATION STOP` and `EXIT`.
+  - A process crash loses at most the unflushed buffer.
+- **Recovery:**
+  - On open, a half-written record at the end of the newest segment is moved
+    to a `.torn-*` file and the segment is truncated.
+  - Any other damage throws `CorruptStoreException` rather than guessing.
+  - A lock file stops two processes from opening the same database.
+- **Interrupts:** the generator is stopped with a flag, never
+  `Thread.interrupt()`, because an interrupt closes the store's files.
+
+## Query language
+
+Statements end with `;` and can span several lines. Keywords are
+case-insensitive.
+
+| Statement | What it does |
+|---|---|
+| `GENERATION START db=<name> window=<count\|time> size=<n> [interval=<ms>] [events=<n>];` | Start generating trades in the background. `db` is the database to store them in (required; created if new). `count` keeps the last `n` trades and `time` the last `n` seconds. `interval` is the time between trades (default 400 ms). `events` is how many to make (default: until `GENERATION STOP`). |
+| `SELECT ... FROM LOCAL ...;` | Define a live query over the window. Prints how many trades match. |
+| `SELECT ... FROM <database> ...;` | Run a query over a stored database and print the result. Works without the generator running. |
+| `ALSO ...;` | Add to the last query: `WHERE` narrows it (AND), `SELECT` adds aggregates, `GROUP BY` and `LIMIT` replace theirs. A disk query is run again. |
+| `VIEW;` | Watch the live query's full current result, reprinted every time it changes. Enter stops watching. |
+| `CHANGELOG;` | Watch the live query as a log: one row per new trade or changed value. Enter stops watching. |
+| `GENERATION STOP;` | Stop the generator. The window can still be queried. |
+| `SHOW DATABASES;` | List the databases: trades, size on disk, newest trade, and which one is being written to. |
+| `DROP DATABASE <name>;` | Delete a database and its stored trades. Not while the generator is writing to it. |
+| `HELP;` / `EXIT` | |
+
+Grammar:
+```
+select     := SELECT ( * | aggregates ) FROM source [WHERE condition] [GROUP BY group] [LIMIT n]
+also       := ALSO [SELECT aggregates] [WHERE condition] [GROUP BY group] [LIMIT n]
+source     := LOCAL | database [ LAST duration | BETWEEN time AND time ]
+database   := a letter, then letters, digits or _ (case-insensitive; not LOCAL or a keyword)
+aggregates := aggregate ( , aggregate )*
+aggregate  := ( AVG | SUM | MIN | MAX | OPEN | CLOSE ) ( price | qty )  |  COUNT(*)
+condition  := field op value ( ( AND | OR ) field op value )*      -- AND binds tighter; no parentheses
+field      := ticker | side | price | qty                          -- ticker and side allow only = and !=
+op         := = | != | > | < | >= | <=
+group      := ( ticker | side | BUCKET(duration) ) ( , ... )*
+duration   := <n>ms | <n>s | <n>m | <n>h | <n>d
+time       := 2026-11-20 | '2026-11-20 12:05[:30]' | 12:05[:30] (today) | now
+```
+
+Rules worth knowing:
+- **Time ranges** only work with a database.
+  - `LAST 10m` counts back from the newest stored trade, not from now, so it
+    still finds data after a restart.
+  - `BETWEEN` includes both ends.
+  - Times are in the local time zone.
+- **`LIMIT`** only works with a database. It caps the rows printed (default
+  100). For `FROM LOCAL`, the window size is the limit.
+- **`OPEN` / `CLOSE`** are the first and last trade's value in the window or
+  bucket. Together with `MAX` and `MIN` they make candlesticks.
+- **`BUCKET(1m)`** groups trades by the minute they fall in, lined up with
+  the local clock. It works on both paths.
+- **Filtered windows:** a filtered `LOCAL` query only admits matching trades,
+  so a count window holds the last N *matching* trades.
+- **Unknown tickers:** a ticker the generator doesn't trade (`ticker = APPL`)
+  is an error, so a typo doesn't silently match nothing.
+- **Failed statements** change nothing. If one fails while you are watching,
+  the view keeps running.
+
+Examples:
+```sql
+SELECT * FROM LOCAL WHERE ticker = NVDA AND price > 200;
+SELECT AVG(price), MAX(qty), COUNT(*) FROM LOCAL GROUP BY side;
+ALSO WHERE ticker = AAPL;
+
+SELECT COUNT(*), AVG(price) FROM main GROUP BY ticker;
+SELECT * FROM main BETWEEN '2026-11-20 12:00' AND '2026-11-20 12:05' LIMIT 20;
+SELECT OPEN(price), MAX(price), MIN(price), CLOSE(price)
+  FROM main LAST 1h WHERE ticker = TSLA GROUP BY BUCKET(5m);
+SELECT COUNT(*) FROM main BETWEEN 09:30 AND now GROUP BY BUCKET(1h), side;
+
+GENERATION START db=test window=count size=20 events=1000;
+SELECT COUNT(*) FROM test;
+DROP DATABASE test;
+```
+
+Results print as ASCII tables. A database query prints its table and a summary line:
+```
+tsdb> SELECT COUNT(*), AVG(price) FROM main GROUP BY ticker LIMIT 4;
++--------+----------+------------+
+| ticker | COUNT(*) | AVG(price) |
++--------+----------+------------+
+| AAPL   |      326 |     374.08 |
+| AMZN   |      301 |     425.13 |
+| GOOG   |      356 |      86.73 |
+| MSFT   |      367 |     101.68 |
++--------+----------+------------+
+4 rows (2 more, raise LIMIT) from 2000 trades, 16 ms
+```
+
+There are two ways to watch a live query:
+
+- **`VIEW;`** shows its full current result as a table. It is reprinted
+  every time the result changes, under the time of the newest trade.
+- **`CHANGELOG;`** shows a log instead: one table that gains a row per new
+  trade, or with aggregates a row per value that changed (`-` means a group
+  left the window).
+
+With a count window, each new trade pushes the oldest one out, so a
+`GROUP BY ticker` changes two groups per trade.
+
+```
+tsdb> SELECT COUNT(*), AVG(price) FROM LOCAL GROUP BY ticker;
+10 of 10 trades match. VIEW; to watch.
+tsdb> VIEW;
+Current state of the last 10 trades (Enter to stop):
+
+01:09:16.443
++--------+----------+------------+
+| ticker | COUNT(*) | AVG(price) |
++--------+----------+------------+
+| AAPL   |        1 |     354.92 |
+| AMZN   |        2 |     244.46 |
+| GOOG   |        4 |     208.70 |
+| MSFT   |        1 |     117.34 |
+| NVDA   |        2 |     221.25 |
++--------+----------+------------+
+```
+
+## Tests
+
+The tests are plain `main()` harnesses with no framework. Each one exits
+with status 1 on any failure.
 
 ```bash
-java -cp out com.tsdb.Shell
+for t in WindowTest EngineContractTest FilterTest AggregatorTest QueryTest DatabasesTest \
+         RecordCodecTest SegmentTest DiskStoreTest StorageRoundTripTest; do
+  java -cp out com.tsdb.$t | tail -1
+done
 ```
 
-| Command | What it does |
+| Test | Covers |
 |---|---|
-| `GENERATE DATA window=<count\|time> size=<n> [interval=<ms>] [events=<n>]` | Start generating trades in the background. Labels can come in any order, and spaces around `=` are fine. `window=count size=N` keeps the last `N` trades; `window=time size=S` keeps the last `S` seconds of trades. `interval`: about how often a trade arrives, in ms (default `400`). `events`: how many trades to make (`0` or omitted = until `STOP DATA`). |
-| `WINDOW` | Watch the current query's window trade by trade: the trades that match the current filter. |
-| `AGGREGATE <aggregates>` | Watch aggregates over the current query's window. Aggregates are `AVERAGE`, `SUM`, `MIN`, `MAX` (each optionally followed by `price` or `qty`; `price` is the default) and `COUNT`, separated by commas: `AGGREGATE AVERAGE, MAX qty, COUNT`. `AVG` works too. |
-| `AGGREGATE <aggregates> GROUP BY symbol\|side` | One value per ticker (or per side) for every aggregate in the list: `AGGREGATE AVERAGE, COUNT GROUP BY symbol`. `ticker` works too. `GROUP BY` goes last. |
-| `FILTER <condition> [AGGREGATE <aggregates>]` | Start a **new** query over everything in the window: only the matching trades, now and as they arrive. Prints how many trades match; with `AGGREGATE`, watches the aggregates. `FILTER NONE` goes back to the whole window. |
-| `ALSO FILTER <condition> [AGGREGATE <aggregates>]` | **Narrow** the current query: after `FILTER ticker = AAPL`, `ALSO FILTER price < 200` gives `ticker = AAPL AND price < 200`. Keeps (and watches) the query's aggregates unless you give new ones. Can be repeated. |
-| Enter (empty line) | Stop watching. The generator keeps running. |
-| `STOP DATA` | Stop the generator. The window stays and can still be queried (each query then prints once); `GENERATE DATA` starts over with a new window. |
-| `HELP`, `EXIT` | List the commands; quit. |
+| `WindowTest` | count and time window eviction |
+| `EngineContractTest` | the filter → window → aggregates order |
+| `FilterTest` | operators, AND/OR, bad input |
+| `AggregatorTest` | aggregates vs. brute force, GROUP BY, aggregate syntax |
+| `QueryTest` | FROM / LIMIT / BUCKET parsing, times, OPEN/CLOSE, database queries vs. brute force on a real store |
+| `DatabasesTest` | database names, create on write, list, drop, reopen, moving the old single-store layout |
+| `RecordCodecTest`, `SegmentTest` | record format, headers, binary search, torn-tail recovery |
+| `DiskStoreTest` | scans, segment rolling, reopening, crashes, corruption, locking, concurrency, constant memory |
+| `StorageRoundTripTest` | 10,000 generated trades written and read back |
 
-**Condition syntax**
+The storage tests use temporary directories and delete them afterwards.
 
-| Part | Options |
-|---|---|
-| Fields | `ticker` (or `symbol`), `side`, `price`, `qty` (or `quantity`) |
-| Operators | `=` (or `==`) `!=` `>` `<` `>=` `<=`. `ticker` and `side` only allow `=` and `!=` |
-| Combine | `AND`, `OR`. AND binds tighter than OR. No parentheses. |
-| Values | Case-insensitive; quotes are optional (`ticker = 'AAPL'`); no spaces inside a value; tickers are `AAPL`, `MSFT`, `GOOG`, `NVDA`, `AMZN`, `TSLA`; `side` is `BUY` or `SELL`; numbers must be finite |
-
-**How queries work.** A query is a standing filter plus its aggregators,
-running in the "query" engine, so the aggregates update incrementally
-(`onInsert` / `onEvict`) as trades enter and leave its window. `FILTER`
-builds the query from the "all" engine's window, so it always starts from
-everything, no matter what the previous query was. `ALSO FILTER` and
-`AGGREGATE` build it from the current query's trades. Trades the filter
-rejects never enter the query's window and never evict anything, so with a
-`count` window the query holds the last `<size>` *matching* trades, and
-with a `time` window its trades only age out when a newer matching trade
-arrives. A live aggregate line starts with the time of the newest trade in
-the query's window, and nothing prints while the values stay the same.
-
-Commands and keywords are case-insensitive. A misspelled ticker
-(`FILTER ticker = APPL`) is an error instead of silently emptying the
-query, and a command with a mistake typed while watching prints the error
-and keeps watching. When the generator finishes its `events`, the prompt
-comes back by itself. An empty window gives `NaN` for sum/average/min/max
-and `0` for count.
-
-The generator's simulated clock starts at the current time and moves
-forward by a random amount between `interval/2` and `2*interval` per
-trade, so trade timestamps advance at roughly real-time speed. Time
-windows always use these trade timestamps, not the wall clock.
-
-Example session. Lines marked `<-` are what was typed; the rest is output:
+## Layout
 
 ```
-tsdb> GENERATE DATA window=count size=5 interval=60
-Generating trades into a count-based window (last 5 point(s)), about one every 60 ms until STOP DATA. WINDOW shows it.
-
-tsdb> WINDOW
-Watching every trade in a count-based window (last 5 point(s)). Press Enter to stop.
-Window (5 trade(s)):
-  12:49:11.728 GOOG   BUY  $202.75     qty=249
-  12:49:11.834 AAPL   BUY  $88.77      qty=259
-  12:49:11.927 GOOG   BUY  $203.05     qty=347
-  12:49:12.011 MSFT   SELL $87.49      qty=488
-  12:49:12.058 AAPL   BUY  $88.71      qty=93
-
-Incoming: 12:49:12.092 GOOG   SELL $202.06     qty=136
-Window (5 trade(s)):
-  12:49:11.834 AAPL   BUY  $88.77      qty=259
-  ...
-                                                   <- Enter
-Stopped watching. The generator keeps running; STOP DATA stops it.
-
-tsdb> AGGREGATE AVERAGE, MAX qty, COUNT
-Watching AVERAGE price, MAX quantity, COUNT of every trade in a count-based window (last 5 point(s)). A new line prints whenever a value changes. Press Enter to stop.
-  12:49:12.137  AVERAGE price = 156.79   MAX quantity = 488   COUNT = 5
-  12:49:12.240  AVERAGE price = 184.11   MAX quantity = 488   COUNT = 5
-  12:49:12.356  AVERAGE price = 184.50   MAX quantity = 486   COUNT = 5
-                                                   <- Enter
-Stopped watching. The generator keeps running; STOP DATA stops it.
-
-tsdb> AGGREGATE AVERAGE, COUNT GROUP BY symbol
-Watching AVERAGE price GROUP BY symbol, COUNT GROUP BY symbol of every trade in a count-based window (last 5 point(s)). A new line prints whenever a value changes. Press Enter to stop.
-  12:49:12.484
-      AVERAGE price GROUP BY symbol: AAPL 89.40   GOOG 202.22   MSFT 88.32   TSLA 339.68
-      COUNT GROUP BY symbol: AAPL 1   GOOG 2   MSFT 1   TSLA 1
-  12:49:12.549
-      AVERAGE price GROUP BY symbol: AAPL 89.25   GOOG 201.80   MSFT 88.32   TSLA 339.68
-      COUNT GROUP BY symbol: AAPL 2   GOOG 1   MSFT 1   TSLA 1
-                                                   <- Enter
-Stopped watching. The generator keeps running; STOP DATA stops it.
-
-tsdb> FILTER ticker = nvda or ticker = tsla
-New query symbol=NVDA OR symbol=TSLA: 0 of the 5 trade(s) in the window match.
-
-tsdb> ALSO FILTER side = buy AGGREGATE AVERAGE, COUNT
-Query narrowed to (symbol=NVDA OR symbol=TSLA) AND side=BUY: 0 of 0 trade(s) still match.
-Watching AVERAGE price, COUNT of (symbol=NVDA OR symbol=TSLA) AND side=BUY in a count-based window (last 5 point(s)). A new line prints whenever a value changes. Press Enter to stop.
-  (empty)       AVERAGE price = NaN   COUNT = 0
-  12:49:12.882  AVERAGE price = 338.75   COUNT = 1
-ALSO FILTER price < 1000                           <- typed while watching; keeps the aggregates
-Query narrowed to (symbol=NVDA OR symbol=TSLA) AND side=BUY AND price<1000: 1 of 1 trade(s) still match.
-Watching AVERAGE price, COUNT of (symbol=NVDA OR symbol=TSLA) AND side=BUY AND price<1000 in a count-based window (last 5 point(s)). A new line prints whenever a value changes. Press Enter to stop.
-  12:49:12.882  AVERAGE price = 338.75   COUNT = 1
-                                                   <- Enter
-Stopped watching. The generator keeps running; STOP DATA stops it.
-
-tsdb> STOP DATA
-Stopped the generator after 36 trade(s). The window can still be queried; GENERATE DATA starts over.
-
-tsdb> AGGREGATE MAX qty GROUP BY ticker
-Showing MAX quantity GROUP BY symbol of (symbol=NVDA OR symbol=TSLA) AND side=BUY AND price<1000 in a count-based window (last 5 point(s)). The generator is stopped, so this won't change.
-  12:49:12.882
-      MAX quantity GROUP BY symbol: TSLA 5
+src/main/java/com/tsdb/
+  data/        DataPoint, FinancialDataGenerator
+  engine/      StreamEngine, Window, CountWindow, TimeWindow
+  filter/      Filter, FieldFilter, AndFilter, OrFilter, FilterParser
+  aggregate/   Aggregator and the aggregates, GroupByAggregator, GroupKey
+  shell/       Shell, QueryParser, DiskQuery, Databases, TimeLiterals, Table
+  storage/     the append-only log (DiskStore, Segment, RecordCodec, ...)
+src/test/java/com/tsdb/           every test, in one folder
+data/<database>/                  one directory per database (git-ignored)
+out/                              compiled classes (git-ignored)
 ```
 
-### Tests
+## Next steps
 
-The tests are self-contained harnesses with no external test framework.
-Each one exits with status 0 when everything passes and 1 when anything
-fails:
+1. **Latest value:** the newest trade per ticker, e.g. `SELECT CLOSE(price)
+   FROM main GROUP BY ticker` today, or a cheaper dedicated lookup that
+   doesn't scan.
+2. **Real data:** a `LOAD CSV 'file';` statement that bulk-appends historical
+   trades. This gives real prices and much larger datasets to test on.
+3. **Multi-ticker alignment:** one row per time bucket with one column per
+   ticker, so series can be compared side by side.
+4. **Faster disk aggregates:** keep a count, sum, min and max per segment, so
+   database queries can skip whole segments instead of reading them. This only
+   matters once the log reaches millions of trades.
 
-```bash
-java -cp out com.tsdb.WindowTest           # window eviction            -> ALL TESTS PASSED
-java -cp out com.tsdb.EngineContractTest   # filter -> window -> aggregators contract -> ALL CONTRACT TESTS PASSED
-java -cp out com.tsdb.FilterTest           # operators, AND/OR, bad input -> ALL 66 FILTER TESTS PASSED
-java -cp out com.tsdb.AggregatorTest       # aggregates vs brute force, group by, shell aggregate syntax -> ALL 51 AGGREGATOR TESTS PASSED
-```
-
-## Roadmap
-
-```
-VERSION 1  ✅ done
-  Synthetic financial stream -> count/time sliding windows -> display
-
-VERSION 2  ✅ done
-  Filtering (e.g. symbol = AAPL, price > 200)
-
-VERSION 3  ✅ done
-  Aggregations over a window (count, sum, average, min, max, group by), maintained incrementally
-
-VERSION 4  ✅ done
-  Compound filter conditions (AND/OR)
-
-VERSION 5 / final project
-  Persistence to disk, larger datasets, real financial data,
-  more advanced queries (range queries, OHLC bucketed aggregation,
-  multi-series alignment). See "Original Proposal" below.
-```
-
-## Original Proposal (Future Direction)
-
-The original project pitch — retained here as the long-term vision this
-milestone builds toward, once persistence becomes the focus again.
-
-### Design Goals
-- **Append-only**: data points, once written, are never updated or deleted.
-- **Time-ordered storage**: since writes always move forward in time, the
-  system avoids the complexity of general-purpose mutable index structures
-  (e.g. B+-trees) in favor of time-ordered, segmented storage.
-- **Predicate pushdown on time**: queries prune irrelevant data early by
-  using segment-level time metadata, rather than scanning the full dataset.
-
-### Functionality
-
-#### 1. Data Ingestion
-- Accepts write requests in the form `(series_id, timestamp, value)`.
-- Supports batch ingestion of multiple points in a single call.
-- Enforces append-only semantics; no update or delete operations are supported.
-
-#### 2. Persistent Storage
-- Data is persisted to disk and survives process restarts.
-- Storage is organized by series and partitioned into time-based segment files.
-- Points are stored in time order within each segment, enabling efficient
-  range scans and binary search by timestamp.
-
-#### 3. Basic Queries
-- **Range query**: retrieve all points for a given series within a specified
-  time interval.
-- **Latest value**: retrieve the most recent point for a given series.
-
-#### 4. Advanced Queries
-- **Windowed aggregation**: compute OHLC (open/high/low/close), average,
-  min, max, or count over fixed time buckets — analogous to candlestick
-  bars in financial charting.
-- **Multi-series query**: retrieve and align data across multiple series
-  over the same time range, enabling comparisons between tickers.
-
-#### 5. Query Execution Model
-Each query is processed in three stages:
-1. **Resolve** — look up the segment files associated with the requested series.
-2. **Prune** — filter segments to those overlapping the requested time
-   range (predicate pushdown), avoiding unnecessary disk reads.
-3. **Scan and aggregate** — read only the relevant segments and compute the
-   requested result (range output or bucketed aggregation).
-
-### Out of Scope (for now)
-- Updates and deletes
-- Data compression/encoding
-- Secondary indexing beyond time ordering
-- Distribution or replication across multiple nodes
+Design choices that differ from the original proposal: there is one log for
+all tickers rather than one file per series, segments are split by record
+count rather than by time, and stored trades are never updated or deleted
+one by one (`DROP DATABASE` removes a whole database). Because the
+whole log is in time order, time ranges are still found by binary search, and
+a per-ticker query filters within the range.

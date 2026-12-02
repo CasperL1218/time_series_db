@@ -1,14 +1,16 @@
-package com.tsdb;
+package com.tsdb.filter;
+
+import com.tsdb.data.DataPoint;
 
 import java.util.Locale;
 
 /**
  * A single comparison between one field of a {@link DataPoint} and a constant,
- * e.g. {@code symbol=AAPL}, {@code side!=SELL}, {@code price>200},
- * {@code quantity<=100}.
+ * e.g. {@code ticker=AAPL}, {@code side!=SELL}, {@code price>200},
+ * {@code qty<=100}.
  *
- * Text fields (symbol, also called ticker, and side) support only = and !=.
- * Numeric fields (price, quantity) support = != > < >= <=.
+ * Text fields (ticker, side) support only = and !=.
+ * Numeric fields (price, qty) support = != > < >= <=.
  *
  * Text values are normalized to upper case and compared case-insensitively;
  * side must be BUY or SELL. Invalid combinations throw IllegalArgumentException.
@@ -16,27 +18,26 @@ import java.util.Locale;
 public final class FieldFilter implements Filter {
 
     public enum Field {
-        SYMBOL(false), SIDE(false), PRICE(true), QUANTITY(true);
+        SYMBOL("ticker", false), SIDE("side", false), PRICE("price", true), QUANTITY("qty", true);
 
-        final boolean numeric;
-        Field(boolean numeric) { this.numeric = numeric; }
-
-        /** Accepts "symbol" (or "ticker"), "side", "price", "quantity" or "qty". */
-        public static Field fromName(String name) {
-            switch (name.trim().toLowerCase(Locale.ROOT)) {
-                case "symbol":
-                case "ticker":   return SYMBOL;
-                case "side":     return SIDE;
-                case "price":    return PRICE;
-                case "quantity":
-                case "qty":      return QUANTITY;
-                default:
-                    throw new IllegalArgumentException("Unknown field '" + name
-                            + "'. Expected one of: symbol (or ticker), side, price, quantity");
-            }
+        private final String label;
+        public final boolean numeric;
+        Field(String label, boolean numeric) {
+            this.label = label;
+            this.numeric = numeric;
         }
 
-        public String label() { return name().toLowerCase(Locale.ROOT); }
+        /** Accepts the field's one name: ticker, side, price or qty (any case). */
+        public static Field fromName(String name) {
+            String n = name.trim().toLowerCase(Locale.ROOT);
+            for (Field f : values()) {
+                if (f.label.equals(n)) return f;
+            }
+            throw new IllegalArgumentException("Unknown field '" + name.trim() + "'. Expected ticker, side, price or qty");
+        }
+
+        /** The name the query language uses: ticker, side, price or qty. */
+        public String label() { return label; }
     }
 
     public enum Op {
@@ -74,15 +75,15 @@ public final class FieldFilter implements Filter {
 
     private final Field field;
     private final Op op;
-    private final String textValue;   // used when field is symbol or side (upper-cased)
-    private final double numValue;    // used when field is price or quantity
+    private final String textValue;   // used when field is ticker or side (upper-cased)
+    private final double numValue;    // used when field is price or qty
 
-    /** Text comparison: symbol or side. */
+    /** Text comparison: ticker or side. */
     public static FieldFilter text(Field field, Op op, String value) {
         return new FieldFilter(field, op, value, Double.NaN);
     }
 
-    /** Numeric comparison: price or quantity. */
+    /** Numeric comparison: price or qty. */
     public static FieldFilter numeric(Field field, Op op, double value) {
         return new FieldFilter(field, op, null, value);
     }

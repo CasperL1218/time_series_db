@@ -1,4 +1,7 @@
-package com.tsdb;
+package com.tsdb.aggregate;
+
+import com.tsdb.data.DataPoint;
+import com.tsdb.filter.FieldFilter;
 
 import java.util.ArrayDeque;
 import java.util.Deque;

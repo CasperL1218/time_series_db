@@ -1,4 +1,8 @@
-package com.tsdb;
+package com.tsdb.engine;
+
+import com.tsdb.aggregate.Aggregator;
+import com.tsdb.data.DataPoint;
+import com.tsdb.filter.Filter;
 
 import java.util.ArrayList;
 import java.util.Collections;

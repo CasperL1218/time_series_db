@@ -1,4 +1,6 @@
-package com.tsdb;
+package com.tsdb.aggregate;
+
+import com.tsdb.filter.FieldFilter;
 
 /** Minimum of a numeric field over the window. */
 public final class MinAgg extends ExtremumAgg {
