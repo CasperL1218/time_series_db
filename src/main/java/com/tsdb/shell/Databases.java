@@ -1,6 +1,7 @@
 package com.tsdb.shell;
 
 import com.tsdb.storage.DiskStore;
+import com.tsdb.storage.RecordCursor;
 
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
@@ -8,6 +9,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -32,11 +35,19 @@ public final class Databases implements AutoCloseable {
     /** Where trades stored before named databases existed are moved to (see moveOldLayout). */
     public static final String DEFAULT = "main";
 
-    // Words that can follow FROM in a query, so they can't also be database names.
-    private static final Set<String> RESERVED = Set.of("local", "last", "between", "where", "group", "limit");
+    // Words that can follow FROM in a query, so they can't also be database (or table) names.
+    private static final Set<String> RESERVED = Set.of("local", "last", "between", "where", "group", "limit",
+            "join", "on", "table");
 
     private final Path root;
     private final Map<String, DiskStore> open = new LinkedHashMap<>();
+    private final Map<String, StoredTickers> tickers = new HashMap<>();
+
+    /** The tickers seen in one database so far, and where the next scan for more starts. */
+    private static final class StoredTickers {
+        final Set<String> seen = new HashSet<>();
+        long nextSeq;
+    }
 
     public Databases(Path root) {
         this.root = root;
@@ -48,13 +59,18 @@ public final class Databases implements AutoCloseable {
 
     /** A valid database name in lower case, or IllegalArgumentException saying why it isn't one. */
     public static String checkName(String name) {
+        return checkName(name, "database");
+    }
+
+    /** The same rules for another kind of named thing, e.g. "table"; {@code kind} is only used in the error. */
+    static String checkName(String name, String kind) {
         String n = name.trim().toLowerCase(Locale.ROOT);
         if (!n.matches("[a-z][a-z0-9_]{0,31}")) {
-            throw new IllegalArgumentException("'" + name.trim() + "' isn't a database name: use a letter, then letters,"
+            throw new IllegalArgumentException("'" + name.trim() + "' isn't a " + kind + " name: use a letter, then letters,"
                     + " digits or _, at most 32 characters");
         }
         if (RESERVED.contains(n)) {
-            throw new IllegalArgumentException("'" + n + "' is a keyword, so it can't name a database");
+            throw new IllegalArgumentException("'" + n + "' is a keyword, so it can't name a " + kind);
         }
         return n;
     }
@@ -92,6 +108,21 @@ public final class Databases implements AutoCloseable {
     }
 
     /**
+     * The tickers stored in the database, in upper case. The first call scans
+     * the whole database; later ones only read the trades appended since.
+     */
+    public Set<String> tickers(String name) throws IOException {
+        String n = checkName(name);
+        DiskStore s = open(n, false);
+        StoredTickers t = tickers.computeIfAbsent(n, k -> new StoredTickers());
+        try (RecordCursor c = s.scanFromSeq(t.nextSeq)) {
+            while (c.hasNext()) t.seen.add(c.next().getSymbol().toUpperCase(Locale.ROOT));
+            t.nextSeq = c.nextSeq();
+        }
+        return Collections.unmodifiableSet(t.seen);
+    }
+
+    /**
      * Deletes the database: closes its store and removes its segment files,
      * any .torn-* files recovery moved aside, its lock file and then its
      * directory. Files it doesn't recognise are left alone, and so is the
@@ -103,6 +134,7 @@ public final class Databases implements AutoCloseable {
         DiskStore s = open(n, false);
         long trades = s.nextSeq();
         open.remove(n);
+        tickers.remove(n);
         s.close();
         Path dir = root.resolve(n);
         List<Path> files = new ArrayList<>();
