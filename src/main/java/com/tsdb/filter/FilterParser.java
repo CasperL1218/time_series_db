@@ -13,7 +13,7 @@ import java.util.regex.Pattern;
  *   expr      := andGroup ( OR andGroup )*
  *   andGroup  := condition ( AND condition )*
  *   condition := field op value
- *   field     := ticker | side | price | qty
+ *   field     := ticker | side | price | qty | a column the caller's {@link Columns} knows
  *   op        := = | == | != | > | < | >= | <=
  *   value     := a single token, optionally quoted (no spaces or = < > !)
  * </pre>
@@ -32,15 +32,35 @@ public final class FilterParser {
     private static final Pattern AND_SPLIT = Pattern.compile("\\s+AND\\s+", Pattern.CASE_INSENSITIVE);
     // Longest operators first so ">=" is not read as ">" followed by "=200".
     private static final Pattern CONDITION = Pattern.compile(
-            "^\\s*([A-Za-z_]+)\\s*(==|!=|>=|<=|=|>|<)\\s*(.+?)\\s*$");
+            "^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(==|!=|>=|<=|=|>|<)\\s*(.+?)\\s*$");
 
     private FilterParser() {}
+
+    /**
+     * Conditions on columns a trade doesn't have itself, e.g. a joined
+     * table's {@code sector = Tech}.
+     */
+    @FunctionalInterface
+    public interface Columns {
+        /**
+         * The filter for {@code column op value}, or null if the column
+         * isn't one of these, in which case it is read as a trade field.
+         *
+         * @throws IllegalArgumentException if the column is one of these but the condition is invalid
+         */
+        Filter condition(String column, String op, String value);
+    }
 
     /**
      * Parses a full filter expression. Returns a FieldFilter, AndFilter or
      * OrFilter (single-element groups are not wrapped), or ACCEPT_ALL if blank.
      */
     public static Filter parse(String text) {
+        return parse(text, null);
+    }
+
+    /** The same, with conditions on {@code columns} allowed too (null for trade fields only). */
+    public static Filter parse(String text, Columns columns) {
         if (text == null || text.trim().isEmpty()) {
             return Filter.ACCEPT_ALL;
         }
@@ -51,7 +71,7 @@ public final class FilterParser {
         for (String orPart : OR_SPLIT.split(trimmed, -1)) {
             List<Filter> andParts = new ArrayList<>();
             for (String cond : AND_SPLIT.split(orPart, -1)) {
-                andParts.add(parseCondition(cond));
+                andParts.add(parseCondition(cond, columns));
             }
             orParts.add(andParts.size() == 1 ? andParts.get(0) : new AndFilter(andParts));
         }
@@ -59,7 +79,7 @@ public final class FilterParser {
     }
 
     /** Parses one comparison such as "price>=200" or "ticker = 'AAPL'". */
-    private static FieldFilter parseCondition(String cond) {
+    private static Filter parseCondition(String cond, Columns columns) {
         if (cond == null || cond.trim().isEmpty()) {
             throw new IllegalArgumentException("Empty condition (check for doubled AND/OR)");
         }
@@ -71,8 +91,6 @@ public final class FilterParser {
             throw new IllegalArgumentException("Can't parse condition '" + cond.trim()
                     + "'. Expected <field><op><value>, e.g. price>200");
         }
-        FieldFilter.Field field = FieldFilter.Field.fromName(m.group(1));
-        FieldFilter.Op op = FieldFilter.Op.fromSymbol(m.group(2));
         String raw = unquote(m.group(3));
         if (raw.isEmpty()) {
             throw new IllegalArgumentException("Missing value in '" + cond.trim() + "'");
@@ -80,6 +98,10 @@ public final class FilterParser {
         if (raw.matches(".*[=<>!].*") || raw.contains(" ")) {
             throw new IllegalArgumentException("Unexpected value '" + raw + "' in '" + cond.trim() + "'");
         }
+        Filter other = columns == null ? null : columns.condition(m.group(1), m.group(2), raw);
+        if (other != null) return other;
+        FieldFilter.Field field = FieldFilter.Field.fromName(m.group(1));
+        FieldFilter.Op op = FieldFilter.Op.fromSymbol(m.group(2));
 
         if (field.numeric) {
             double v;
