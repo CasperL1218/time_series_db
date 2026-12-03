@@ -149,20 +149,28 @@ doesn't matter for keywords.
 | `GENERATION STOP;` | Stop making trades. The window can still be queried. |
 | `SHOW DATABASES;` | List the databases: number of trades, size, newest trade, and which one is being written to. |
 | `DROP DATABASE <name>;` | Delete a database and all its trades. Not allowed while the generator writes to it. |
+| `LOAD TABLE <name> FROM '<file.csv>';` | Load a CSV as a table to join with. Its header needs a `ticker` or `side` column, which becomes the join key. Kept in memory until `EXIT`. |
+| `SHOW TABLES;` | List the loaded tables: join key, other columns and number of rows. |
+| `DROP TABLE <name>;` | Forget a loaded table. To change a table, drop it and load it again. |
+| `LOAD CSV '<file.csv>' INTO <database>;` | Add a file of trades to a database (created if new). A bad row loads nothing. Not allowed into the database the generator writes to. |
 | `HELP;` / `EXIT` | Show help / quit. |
 
 Full grammar:
 ```
 select     := SELECT ( * | aggregates ) FROM source [WHERE condition] [GROUP BY group] [LIMIT n]
 also       := ALSO [SELECT aggregates] [WHERE condition] [GROUP BY group] [LIMIT n]
-source     := LOCAL | database [ LAST duration | BETWEEN time AND time ]
+source     := LOCAL | database [ LAST duration | BETWEEN time AND time ] [ JOIN table ON key ]
 database   := a letter, then letters, digits or _ (not LOCAL or a keyword)
+table      := a table loaded with LOAD TABLE (named like a database)
+key        := ticker | side                                        -- the table's key column
 aggregates := aggregate ( , aggregate )*
 aggregate  := ( AVG | SUM | MIN | MAX | OPEN | CLOSE ) ( price | qty )  |  COUNT(*)
 condition  := field op value ( ( AND | OR ) field op value )*      -- AND binds tighter; no parentheses
-field      := ticker | side | price | qty                          -- ticker and side allow only = and !=
+field      := ticker | side | price | qty | column                 -- text fields allow only = and !=
+column     := a column of the joined table (only with JOIN)
 op         := = | != | > | < | >= | <=
-group      := ( ticker | side | BUCKET(duration) ) ( , ... )*
+group      := ( ticker | side | BUCKET(duration) | column ) ( , ... )*
+load       := LOAD TABLE table FROM 'file' | LOAD CSV 'file' INTO database
 duration   := <n>ms | <n>s | <n>m | <n>h | <n>d
 time       := 2026-11-20 | '2026-11-20 12:05[:30]' | 12:05[:30] (today) | now
 ```
@@ -180,8 +188,13 @@ Rules worth knowing:
 - **Filtered windows:** a `LOCAL` query with `WHERE` only lets matching
   trades into its window, so a count window holds the last N *matching*
   trades.
+- **`JOIN`** only works on a database, goes right after the database and
+  its time range, and lets `WHERE` and `GROUP BY` use the table's columns.
+  See [Joins and CSV files](#joins-and-csv-files).
 - **Typos in tickers** (`ticker = APPL`) are an error, so they don't quietly
-  match nothing.
+  match nothing. A ticker is known if the generator trades it or if the
+  database being queried holds a trade with it (for example one loaded from
+  a CSV).
 - **A command that fails changes nothing.** If it fails while you're
   watching, the view keeps running.
 
@@ -217,11 +230,6 @@ tsdb> SELECT COUNT(*), AVG(price) FROM main GROUP BY ticker LIMIT 4;
 
 ## Joins and CSV files
 
-> **Status:** the join engine (`join` package) and the CSV loaders (`csv`
-> package) are built and tested (`JoinTest`, `CsvTest`). The shell commands
-> below are the **agreed design** and are being added next; they don't work
-> in the shell yet.
->
 > **Scope of version 1: joins work only on saved databases** (`FROM main
 > JOIN ...`), meaning the trades stored on disk. They don't work on the live
 > window (`FROM LOCAL`). `LOAD CSV ... INTO` (below) is how you get real
@@ -296,7 +304,7 @@ Example 3 in the STREAM paper (Arasu et al., 2004).
 
 ### Loading trades from a CSV
 
-`TradeCsvLoader` adds real trades from a file to a database. The planned
+`TradeCsvLoader` adds real trades from a file to a database. The
 shell command is `LOAD CSV 'file' INTO <database>;`. The file needs exactly
 these columns, in any order:
 
@@ -344,7 +352,7 @@ framework. Each prints its checks and exits with an error code if any fail.
 
 ```bash
 for t in WindowTest EngineContractTest FilterTest AggregatorTest QueryTest DatabasesTest \
-         RecordCodecTest SegmentTest DiskStoreTest StorageRoundTripTest JoinTest CsvTest; do
+         RecordCodecTest SegmentTest DiskStoreTest StorageRoundTripTest JoinTest CsvTest JoinQueryTest; do
   java -cp out com.tsdb.$t | tail -1
 done
 ```
@@ -363,8 +371,10 @@ done
 | `JoinTest` | **new:** table lookups, inner join, joined filters, group by sector vs. a by-hand answer, bad input |
 | `CsvTest` | **new:** quotes, line endings and errors; loading tables; loading trades into a real database (all-or-nothing, time order, bad values); the sample files |
 
+| `JoinQueryTest` | **new:** the `JOIN` clause, joined columns in `WHERE` / `GROUP BY`, joined database queries vs. by-hand counts on the sample files, and the four new shell commands run through the real shell |
+
 `CsvTest` checks the sample files only when run from the repository's
-top folder. Storage tests use temporary folders and clean up after
+top folder, and `JoinQueryTest` must be run from there. Storage tests use temporary folders and clean up after
 themselves.
 
 ## Folder layout
@@ -375,7 +385,7 @@ src/main/java/com/tsdb/
   engine/      StreamEngine, Window, CountWindow, TimeWindow
   filter/      Filter, FieldFilter, AndFilter, OrFilter, FilterParser
   aggregate/   Aggregator and the aggregates, GroupByAggregator, GroupKey
-  shell/       Shell, QueryParser, DiskQuery, Databases, TimeLiterals, Table
+  shell/       Shell, QueryParser, DiskQuery, Databases, Tables, Catalog, TimeLiterals, Table
   storage/     saving trades to disk (DiskStore, Segment, RecordCodec, ...)
   join/        RefTable, Join                                   (new)
   csv/         CsvReader, RefTableLoader, TradeCsvLoader        (new)
@@ -389,19 +399,15 @@ out/                      compiled classes (not saved in git)
 
 ## Next steps
 
-1. **Finish joins in the shell (version 1, saved databases only):** the
-   `LOAD TABLE`, `SHOW TABLES`, `DROP TABLE`, `FROM <database> JOIN ... ON`
-   and `LOAD CSV ... INTO` commands, plus connecting `Join` to the database
-   query loop.
-2. **Joins on the live window:** `FROM LOCAL JOIN ... ON`, by adding the same
+1. **Joins on the live window:** `FROM LOCAL JOIN ... ON`, by adding the same
    join check to the live engine.
-3. **Latest value:** the newest trade per ticker without reading the whole
+2. **Latest value:** the newest trade per ticker without reading the whole
    database.
-4. **Side-by-side tickers:** one row per time bucket with one column per
+3. **Side-by-side tickers:** one row per time bucket with one column per
    ticker, e.g. AAPL vs MSFT each minute. This would be a join of two trade
    series on time; because trades are stored in time order, the two sides
    can be merged in one pass.
-5. **Faster database queries:** keep a count, sum, min and max per file, so
+4. **Faster database queries:** keep a count, sum, min and max per file, so
    queries can skip whole files. Only matters at millions of trades.
 
 Differences from the original proposal: all tickers share one log instead
