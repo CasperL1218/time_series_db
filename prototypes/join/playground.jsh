@@ -40,20 +40,14 @@ try (RecordCursor c = history.scanAll()) {
 }
 System.out.println("\nCOUNT(*) GROUP BY sector: " + countBySector + "   (" + unmatched + " trades had no row: TSLA)");
 
-// 4. The real query engine, with the join applied as a filter in front of WHERE.
-//    This is the stopgap from the ticket (step 6), so the output is a real query result table.
-Filter joinFilter = new Filter() {
-    public boolean test(DataPoint p) { return join.matches(p); }
-    public String describe() { return join.describe(); }
-};
+// 4. The real query engine, with the join passed to DiskQuery, which applies it before WHERE.
+//    (In the shell this is one line: SELECT ... FROM history JOIN sectors ON ticker ...;)
 void run(String query, Filter extraWhere) {
     // query is what you'd type after SELECT, e.g. "AVG(price), COUNT(*) FROM history GROUP BY ticker"
     QueryParser.Clauses c = QueryParser.parseClauses(query, false);
-    List<Filter> parts = new ArrayList<>(List.of(joinFilter));
-    if (c.where != null) parts.add(c.where);
-    if (extraWhere != null) parts.add(extraWhere);
-    DiskQuery q = new DiskQuery(c.database, c.range, new AndFilter(parts), c.select, c.groupBy, c.limit);
-    System.out.println("\nSELECT " + query + "   + " + join.describe() + (extraWhere == null ? "" : " WHERE " + extraWhere.describe()));
+    Filter where = c.where == null ? extraWhere : extraWhere == null ? c.where : new AndFilter(List.of(c.where, extraWhere));
+    DiskQuery q = new DiskQuery(c.database, c.range, join, where, c.select, c.groupBy, c.limit);
+    System.out.println("\n" + q.describe());
     q.print(q.run(history), System.out);
 }
 
