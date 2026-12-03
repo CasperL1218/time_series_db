@@ -1,6 +1,8 @@
 package com.tsdb.shell;
 
 import com.tsdb.aggregate.Aggregator;
+import com.tsdb.csv.RefTableLoader;
+import com.tsdb.csv.TradeCsvLoader;
 import com.tsdb.aggregate.GroupByAggregator;
 import com.tsdb.aggregate.GroupKey;
 import com.tsdb.data.DataPoint;
@@ -10,6 +12,8 @@ import com.tsdb.engine.StreamEngine;
 import com.tsdb.engine.TimeWindow;
 import com.tsdb.engine.Window;
 import com.tsdb.filter.Filter;
+import com.tsdb.join.RefTable;
+import com.tsdb.storage.CorruptRecordException;
 import com.tsdb.storage.DiskStore;
 import com.tsdb.storage.RecordCursor;
 import com.tsdb.storage.StoreStats;
@@ -19,6 +23,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,6 +37,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Interactive shell: start the data generator, then query its live window,
@@ -56,8 +65,8 @@ import java.util.function.Supplier;
  * <pre>
  *   GENERATION START db=&lt;name&gt; window=&lt;count|time&gt; size=&lt;n&gt; [interval=&lt;ms&gt;] [events=&lt;n&gt;];
  *                         start generating trades in the background (labels in any order)
- *   SELECT * | aggregates FROM LOCAL | FROM database [range] [WHERE condition]
- *          [GROUP BY ticker|side|BUCKET(d), ...] [LIMIT n];
+ *   SELECT * | aggregates FROM LOCAL | FROM database [range] [JOIN table ON ticker|side]
+ *          [WHERE condition] [GROUP BY ticker|side|BUCKET(d)|column, ...] [LIMIT n];
  *                         a new query. Aggregates are AVG | SUM | MIN | MAX | OPEN | CLOSE
  *                         (price|qty) and COUNT(*), separated by commas
  *   ALSO [SELECT aggregates] [WHERE condition] [GROUP BY ...] [LIMIT n];
@@ -69,10 +78,16 @@ import java.util.function.Supplier;
  *   GENERATION STOP;      stop the generator; the window can still be queried
  *   SHOW DATABASES;       the databases, with their trade counts and sizes
  *   DROP DATABASE name;   delete a database
+ *   LOAD TABLE name FROM 'file.csv';   load a reference table to JOIN with (in memory until EXIT)
+ *   SHOW TABLES;          the loaded tables, with their join key, columns and row counts
+ *   DROP TABLE name;      forget a loaded table
+ *   LOAD CSV 'file.csv' INTO database; append a file of trades to a database
  *   HELP;  EXIT
  * </pre>
  * The condition uses the FilterParser syntax (ticker = AAPL, price < 200,
- * side = BUY, joined with AND / OR).
+ * side = BUY, joined with AND / OR). With a JOIN, the condition and GROUP BY
+ * may also name the table's columns (see {@link com.tsdb.join.Join}); a JOIN
+ * works on databases only, not on LOCAL.
  *
  * The generator feeds two engines with the same window type and size: one
  * keeps every trade, the other runs the live query, i.e. its filter and its
@@ -100,7 +115,30 @@ public class Shell {
             "Usage: GENERATION START db=<name> window=<count|time> size=<n> [interval=<ms>] [events=<n>];";
     private static final int PRICE_LOOKBACK = 10_000; // stored trades read to find each ticker's last price
 
+    private static final Pattern LOAD_TABLE = Pattern.compile("^LOAD\\s+TABLE\\s+(\\S+)\\s+FROM\\s+(.+)$",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern LOAD_CSV = Pattern.compile("^LOAD\\s+CSV\\s+(.+?)\\s+INTO\\s+(\\S+)$",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final String LOAD_USAGE = "LOAD TABLE <name> FROM '<file.csv>'; loads a table to join with,"
+            + " LOAD CSV '<file.csv>' INTO <database>; stores a file of trades";
+
     private final Databases dbs;              // the named databases under the data directory; prompt thread only
+    private final Tables tables = new Tables(); // the tables loaded with LOAD TABLE; prompt thread only
+    private final Catalog catalog = new Catalog() { // what a query's text may name; prompt thread only
+        @Override
+        public RefTable table(String name) {
+            return tables.get(name);
+        }
+
+        @Override
+        public boolean hasTicker(String database, String ticker) {
+            try {
+                return dbs.tickers(database).contains(ticker);
+            } catch (IOException | UncheckedIOException | CorruptRecordException e) {
+                throw new IllegalArgumentException("Can't read the database '" + database + "': " + reason(e), e);
+            }
+        }
+    };
     private DiskStore store;                  // the database the current (or last) run writes to; null before the first
     private String storeName;                 // its name
     private final Object pause = new Object(); // the generator waits on it between trades; stopGenerator notifies it
@@ -257,17 +295,34 @@ public class Shell {
                 }
                 return;
             case "SHOW":
-                if (words.length != 2 || !words[1].equalsIgnoreCase("DATABASES")) {
-                    throw new IllegalArgumentException("SHOW DATABASES; lists the databases");
+                if (words.length == 2 && words[1].equalsIgnoreCase("DATABASES")) {
+                    showDatabases();
+                    return;
                 }
-                showDatabases();
-                return;
+                if (words.length == 2 && words[1].equalsIgnoreCase("TABLES")) {
+                    showTables();
+                    return;
+                }
+                throw new IllegalArgumentException("SHOW DATABASES; lists the databases, SHOW TABLES; the loaded tables");
             case "DROP":
-                if (words.length != 3 || !words[1].equalsIgnoreCase("DATABASE")) {
-                    throw new IllegalArgumentException("DROP DATABASE <name>; deletes a database, e.g. DROP DATABASE main;");
+                if (words.length == 3 && words[1].equalsIgnoreCase("DATABASE")) {
+                    dropDatabase(words[2]);
+                    return;
                 }
-                dropDatabase(words[2]);
+                if (words.length == 3 && words[1].equalsIgnoreCase("TABLE")) {
+                    System.out.println("Dropped table " + tables.drop(words[2]).name() + ".");
+                    return;
+                }
+                throw new IllegalArgumentException("DROP DATABASE <name>; deletes a database, DROP TABLE <name>;"
+                        + " forgets a loaded table");
+            case "LOAD": {
+                Matcher table = LOAD_TABLE.matcher(statement);
+                Matcher csv = LOAD_CSV.matcher(statement);
+                if (table.matches()) loadTable(table.group(1), table.group(2));
+                else if (csv.matches()) loadCsv(csv.group(1), csv.group(2));
+                else throw new IllegalArgumentException(LOAD_USAGE);
                 return;
+            }
             case "HELP":
                 noArguments(words);
                 printHelp();
@@ -539,6 +594,90 @@ public class Shell {
         System.out.println("Dropped " + n + " (" + Table.count(trades, "trade") + ").");
     }
 
+    // ---- Tables and CSV files: LOAD TABLE, SHOW TABLES, LOAD CSV ----
+
+    /** LOAD TABLE name FROM 'file': reads a CSV into memory as a table that queries can JOIN. */
+    private void loadTable(String name, String file) {
+        String n = Tables.checkName(name);
+        if (tables.contains(n)) { // before reading the file: a taken name fails whatever the file holds
+            throw new IllegalArgumentException("A table named '" + n + "' is already loaded. DROP TABLE " + n + "; first");
+        }
+        Path path = csvFile(file);
+        RefTable table;
+        try {
+            table = RefTableLoader.load(n, path);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Can't read " + path + ": " + reason(e), e);
+        }
+        tables.add(table);
+        System.out.println("Loaded table " + n + ": " + Table.count(table.size(), "row") + ", keyed on " + table.keyColumn()
+                + ". Join it with e.g. SELECT COUNT(*) FROM <database> JOIN " + n + " ON " + table.keyColumn() + ";");
+    }
+
+    /** One row per loaded table: its join key, its other columns and its row count. */
+    private void showTables() {
+        List<List<String>> rows = new ArrayList<>();
+        for (RefTable t : tables.all()) {
+            List<String> columns = new ArrayList<>(t.columns());
+            columns.remove(t.keyColumn());
+            rows.add(List.of(t.name(), t.keyColumn(), String.join(", ", columns), String.valueOf(t.size())));
+        }
+        if (rows.isEmpty()) {
+            System.out.println("No tables loaded. LOAD TABLE <name> FROM '<file.csv>'; loads one.");
+            return;
+        }
+        Table.fit(List.of("table", "join key", "columns", "rows"), new boolean[] {false, false, false, true}, rows)
+                .print(System.out, rows);
+    }
+
+    /**
+     * LOAD CSV 'file' INTO database: appends the file's trades to the
+     * database, creating it if new. All or nothing: a bad row stores nothing
+     * (see {@link TradeCsvLoader}), and a database created for a load that
+     * stored nothing is removed again. Not into the database the generator
+     * is writing to: the two would interleave timestamps.
+     */
+    private void loadCsv(String file, String database) {
+        String n = Databases.checkName(database);
+        if (isRunning() && n.equals(storeName)) {
+            throw new IllegalArgumentException("The generator is writing to " + n + ". GENERATION STOP; first,"
+                    + " or load into another database");
+        }
+        Path path = csvFile(file);
+        boolean existed = dbs.exists(n);
+        try {
+            DiskStore into = dbs.open(n, true);
+            try {
+                TradeCsvLoader.Result r = TradeCsvLoader.load(path, into);
+                System.out.println(r.rows == 0 ? "No trades in " + path + "; nothing loaded."
+                        : "Loaded " + Table.count(r.rows, "trade") + " into " + n + ", from "
+                                + DiskQuery.time(r.firstTimestamp) + " to " + DiskQuery.time(r.lastTimestamp) + ".");
+            } finally {
+                if (!existed && into.nextSeq() == 0) dbs.drop(n);
+            }
+        } catch (IOException e) {
+            System.out.println("Storage error: " + reason(e));
+        }
+    }
+
+    /** A file name as typed, quoted or (without spaces) bare, as the path of a file that exists. */
+    private static Path csvFile(String typed) {
+        String t = typed.trim();
+        boolean quoted = t.length() >= 2 && (t.startsWith("'") && t.endsWith("'") || t.startsWith("\"") && t.endsWith("\""));
+        if (quoted) t = t.substring(1, t.length() - 1);
+        if (t.isBlank() || !quoted && t.matches(".*[\\s'\"].*")) {
+            throw new IllegalArgumentException("Put the file name in quotes, e.g. 'samples/sectors.csv'. " + LOAD_USAGE);
+        }
+        Path path;
+        try {
+            path = Path.of(t);
+        } catch (InvalidPathException e) {
+            throw new IllegalArgumentException("'" + t + "' isn't a file name: " + e.getReason(), e);
+        }
+        if (!Files.isRegularFile(path)) throw new IllegalArgumentException("No file at '" + t + "'");
+        return path;
+    }
+
     /** "512 B", "32.0 KB", "1.5 MB". */
     private static String size(long bytes) {
         if (bytes < 1024) return bytes + " B";
@@ -587,7 +726,7 @@ public class Shell {
      * effect.
      */
     private void query(String rest, boolean also) {
-        QueryParser.Clauses c = QueryParser.parseClauses(rest, also);
+        QueryParser.Clauses c = QueryParser.parseClauses(rest, also, catalog, also && lastWasDisk ? diskQuery : null);
         if (also ? lastWasDisk : c.source == QueryParser.Source.DATABASE) {
             DiskQuery q = also ? diskQuery.also(c) : DiskQuery.of(c);
             if (also) System.out.println("Now: " + q.describe());
@@ -927,7 +1066,7 @@ public class Shell {
         System.out.println("      Start generating trades. count keeps the last <size> trades, time the last <size> seconds.");
         System.out.println("      interval: ms between trades (default 400). events: how many (default: until GENERATION STOP).");
         System.out.println("      db: the database the trades are stored in (created if new).");
-        System.out.println("  SELECT * | <aggregates> FROM LOCAL | FROM <database> [<range>]");
+        System.out.println("  SELECT * | <aggregates> FROM LOCAL | FROM <database> [<range>] [JOIN <table> ON <key>]");
         System.out.println("         [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];");
         System.out.println("      LOCAL is the live window (VIEW; watches it). A database is scanned once.");
         System.out.println("      aggregates: AVG(f), SUM(f), MIN(f), MAX(f), OPEN(f), CLOSE(f) with f = price or qty;");
@@ -936,10 +1075,15 @@ public class Shell {
         System.out.println("                  ops: = != > < >= <=");
         System.out.println("      range:      LAST 10m | BETWEEN '2026-11-20 12:00' AND now   (databases only)");
         System.out.println("      group:      ticker, side and/or BUCKET(<duration>), separated by commas");
+        System.out.println("      JOIN:       adds a loaded table's columns to each trade, matched on the table's key");
+        System.out.println("                  (ticker or side); databases only. Trades with no row are left out and");
+        System.out.println("                  counted. WHERE (= and != only) and GROUP BY can then use the columns.");
         System.out.println("      LIMIT:      rows printed (databases only, default 100)");
         System.out.println("      e.g. SELECT AVG(price), COUNT(*) FROM LOCAL WHERE ticker = AAPL GROUP BY side;");
         System.out.println("           SELECT OPEN(price), MAX(price), MIN(price), CLOSE(price) FROM main LAST 1h");
         System.out.println("             WHERE ticker = NVDA GROUP BY BUCKET(1m);");
+        System.out.println("           SELECT AVG(price), COUNT(*) FROM history JOIN sectors ON ticker");
+        System.out.println("             WHERE sector != Retail GROUP BY sector;");
         System.out.println("  ALSO [SELECT <aggregates>] [WHERE <condition>] [GROUP BY <group>] [LIMIT <n>];");
         System.out.println("      Add to the last query: WHERE narrows it, SELECT adds aggregates, GROUP BY / LIMIT replace.");
         System.out.println("  VIEW;            Watch the live query's full current result, reprinted every time it changes.");
@@ -948,6 +1092,12 @@ public class Shell {
         System.out.println("  GENERATION STOP; Stop the generator.");
         System.out.println("  SHOW DATABASES;  List the databases (under --data-dir, default data).");
         System.out.println("  DROP DATABASE <name>;  Delete a database and its stored trades.");
+        System.out.println("  LOAD TABLE <name> FROM '<file.csv>';  Load a CSV as a table to JOIN with. Its header needs a");
+        System.out.println("                   ticker or side column (the join key). Kept in memory until EXIT.");
+        System.out.println("  SHOW TABLES;     List the loaded tables.");
+        System.out.println("  DROP TABLE <name>;  Forget a loaded table (to change one, drop it and load it again).");
+        System.out.println("  LOAD CSV '<file.csv>' INTO <database>;  Append a file of trades (header time,ticker,price,qty,side;");
+        System.out.println("                   rows in time order) to a database. A bad row loads nothing.");
         System.out.println("  HELP;  EXIT");
         System.out.println("Tickers: " + String.join(", ", FinancialDataGenerator.SYMBOLS));
     }
